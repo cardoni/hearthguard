@@ -280,16 +280,40 @@ class RingPartnerClient:
             req_headers["Authorization"] = f"Bearer {access_token}"
 
         last_response: httpx.Response | None = None
+        method_upper = method.upper()
         for attempt in range(self._max_retries + 1):
-            resp = await self._client.request(
-                method,
-                url,
-                headers=req_headers,
-                json=json_body,
-                data=data,
-                content=content,
-                params=params,
-            )
+            try:
+                resp = await self._client.request(
+                    method,
+                    url,
+                    headers=req_headers,
+                    json=json_body,
+                    data=data,
+                    content=content,
+                    params=params,
+                )
+            except httpx.TransportError as exc:
+                is_connect_err = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
+                is_idempotent_err = method_upper in ("GET", "HEAD", "DELETE", "OPTIONS") and (
+                    isinstance(
+                        exc, (httpx.ReadTimeout, httpx.RemoteProtocolError, httpx.PoolTimeout)
+                    )
+                )
+                if (is_connect_err or is_idempotent_err) and attempt < self._max_retries:
+                    delay = self._base_backoff_sec * (2**attempt)
+                    logger.warning(
+                        "ring_api_transport_retry",
+                        method=method_upper,
+                        url=url,
+                        attempt=attempt + 1,
+                        delay_sec=delay,
+                        error_type=type(exc).__name__,
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise
+
             last_response = resp
             if resp.status_code == 401:
                 raise RingUnauthorizedError(f"Ring API returned 401 for {method} {url}")

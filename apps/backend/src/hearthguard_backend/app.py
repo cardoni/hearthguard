@@ -63,7 +63,7 @@ from hearthguard_backend.tenant_auth import TenantPrincipal, TenantRole, TenantT
 from hearthguard_backend.token_refresher import RefreshStatus, RingTokenRefresher
 from hearthguard_backend.visits import CaregiverVisitService
 from hearthguard_core.clock import Clock, SystemClock
-from hearthguard_core.crypto import TokenCipher, generate_encryption_key_b64
+from hearthguard_core.crypto import TokenCipher, TokenCryptoError, generate_encryption_key_b64
 from hearthguard_core.db.models import (
     ActivityAlertRow,
     CameraLiveFrameRow,
@@ -452,6 +452,30 @@ def _default_cipher() -> TokenCipher:
     )
 
 
+def _parse_heartbeat_details(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _is_vision_heartbeat_ready(
+    hb: DeadManHeartbeatRow | None,
+    *,
+    now_ms: int,
+    max_age_ms: int,
+) -> bool:
+    if hb is None or hb.last_heartbeat_ms <= 0:
+        return False
+    if (now_ms - hb.last_heartbeat_ms) > max_age_ms:
+        return False
+    details = _parse_heartbeat_details(hb.details_json)
+    return details.get("token_cipher_ok") is not False
+
+
 def _default_auth_config() -> RingAuthConfig:
     scopes_raw = os.environ.get("RING_OAUTH_SCOPES", "").strip()
     return RingAuthConfig(
@@ -822,8 +846,8 @@ def create_app(
                 # Stale-job safety net: if dedicated hearthguard-vision worker hasn't claimed a job within 5s
                 async with active_db.session() as session:
                     vis_hb = await session.get(DeadManHeartbeatRow, "hearthguard-vision")
-                vision_worker_fresh = (
-                    vis_hb is not None and (now_ms - vis_hb.last_heartbeat_ms) <= 60_000
+                vision_worker_fresh = _is_vision_heartbeat_ready(
+                    vis_hb, now_ms=now_ms, max_age_ms=60_000
                 )
                 if not vision_worker_fresh:
                     rt = _get_embedded_vision()
@@ -2821,13 +2845,23 @@ def create_app(
                     "age_sec": None,
                     "details": {},
                 }
+            details = _parse_heartbeat_details(hb.details_json)
+            if hb.last_heartbeat_ms <= 0:
+                return {
+                    "service_name": name,
+                    "online": False,
+                    "last_heartbeat_ms": None,
+                    "age_sec": None,
+                    "details": details,
+                }
             age_sec = max(0.0, round((now_ms - hb.last_heartbeat_ms) / 1000.0, 1))
+            cipher_ok = details.get("token_cipher_ok") is not False
             return {
                 "service_name": name,
-                "online": age_sec <= 90.0,
+                "online": age_sec <= 90.0 and cipher_ok,
                 "last_heartbeat_ms": hb.last_heartbeat_ms,
                 "age_sec": age_sec,
-                "details": json.loads(hb.details_json) if hb.details_json else {},
+                "details": details,
             }
 
         frames_by_cam = {
@@ -2935,7 +2969,7 @@ def create_app(
         now_ms = active_clock.now_ms()
         async with active_db.session() as session:
             vis_hb = await session.get(DeadManHeartbeatRow, "hearthguard-vision")
-        vision_online = vis_hb is not None and (now_ms - vis_hb.last_heartbeat_ms) <= 45_000
+        vision_online = _is_vision_heartbeat_ready(vis_hb, now_ms=now_ms, max_age_ms=45_000)
 
         if vision_online:
             for _ in range(6):
@@ -3048,17 +3082,49 @@ def create_app(
         comp_ids = json.loads(cam.component_ids_json) if cam.component_ids_json else []
         comp_id = str(comp_ids[0]) if len(comp_ids) > 1 else None
 
-        tok = await refresher.read_access_token(cam.ring_account_id)
+        try:
+            tok = await refresher.read_access_token(cam.ring_account_id)
+        except TokenCryptoError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    "Cannot decrypt Ring OAuth token on backend (HEARTHGUARD_TOKEN_ENCRYPTION_KEYS "
+                    "mismatch or missing). Re-link your Ring account or restore the encryption key."
+                ),
+            ) from exc
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Linked Ring account record not found; please re-link your Ring account.",
+            ) from exc
+
+        access_token = tok.access_token
+        token_version = tok.token_version
+        if tok.expires_at_ms <= active_clock.now_ms() + 60_000 and _has_real_ring_oauth_creds(
+            active_auth_config
+        ):
+            proactive = await refresher.refresh_account_locked(
+                cam.ring_account_id,
+                force=False,
+                expected_version=tok.token_version,
+            )
+            if (
+                proactive.status in (RefreshStatus.ROTATED, RefreshStatus.ALREADY_ROTATED)
+                and proactive.access_token
+            ):
+                access_token = proactive.access_token
+                token_version = proactive.token_version
+
         try:
             sess = await active_ring_client.create_whep_session(
-                tok.access_token,
+                access_token,
                 camera_id,
                 offer_sdp=body.offer_sdp,
                 component_id=comp_id,
             )
         except RingUnauthorizedError:
             recovery = await refresher.recover_after_401(
-                cam.ring_account_id, failed_token_version=tok.token_version
+                cam.ring_account_id, failed_token_version=token_version
             )
             if (
                 recovery.status not in (RefreshStatus.ROTATED, RefreshStatus.ALREADY_ROTATED)
@@ -3068,12 +3134,18 @@ def create_app(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail="Ring account requires re-authentication",
                 ) from None
-            sess = await active_ring_client.create_whep_session(
-                recovery.access_token,
-                camera_id,
-                offer_sdp=body.offer_sdp,
-                component_id=comp_id,
-            )
+            try:
+                sess = await active_ring_client.create_whep_session(
+                    recovery.access_token,
+                    camera_id,
+                    offer_sdp=body.offer_sdp,
+                    component_id=comp_id,
+                )
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Ring WHEP live view failed: {exc}",
+                ) from exc
         except Exception as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,

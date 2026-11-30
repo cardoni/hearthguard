@@ -1,5 +1,8 @@
 # Fly.io deployment config for HearthGuard Stateful Vision Worker (ONNX + RTSPS/PyAV)
 # Deploy remotely without local Docker load: `make fly-deploy-vision`
+# Required Fly secrets (must match `hearthguard-backend`):
+#   DATABASE_URL, HEARTHGUARD_TOKEN_ENCRYPTION_KEYS (and HEARTHGUARD_TOKEN_PRIMARY_KID if non-default),
+#   HEARTHGUARD_INTERNAL_API_KEY, RING_CLIENT_ID, RING_CLIENT_SECRET
 app = "hearthguard-vision"
 primary_region = "sjc"
 

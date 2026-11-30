@@ -422,3 +422,159 @@ async def test_ring_303_redirect_history_snapshot_whep_and_drill_isolation() -> 
 
     await ring_http.aclose()
     await db.dispose()
+
+
+async def test_vision_token_key_mismatch_diagnostics_and_standby_fallback() -> None:
+    from hearthguard_core.db.models import VisionJobRow
+    from hearthguard_core.db.queue import DurableJobQueue
+    from hearthguard_vision.runtime import verify_vision_token_cipher
+
+    clock = SimulatedClock(start_ms=1_764_460_800_000)
+    db = DatabaseManager("sqlite+aiosqlite:///:memory:")
+    await db.create_schema()
+
+    backend_cipher = TokenCipher.from_b64_keyring(
+        {"k1": generate_encryption_key_b64()}, primary_kid="k1"
+    )
+    mismatched_cipher = TokenCipher.from_b64_keyring(
+        {"ephemeral": generate_encryption_key_b64()}, primary_kid="ephemeral"
+    )
+    hmac_secret = "ring_wh_hmac_mismatch_test"
+    fake_ring = FakeRingPartnerServer(clock=clock)
+    ring_http = httpx.AsyncClient(transport=fake_ring.as_httpx_transport())
+    ring_client = RingPartnerClient(
+        rtsps_base_url="rtsps://127.0.0.1:65530",
+        http_client=ring_http,
+        max_retries=1,
+        base_backoff_sec=0.01,
+    )
+    auth_cfg = RingAuthConfig(
+        client_id="ring_cid_mismatch",
+        client_secret="ring_csec_mismatch",
+        redirect_uri="https://app.example.com/auth/ring/callback",
+        scopes=["devices.read", "video.read"],
+    )
+    app = create_app(
+        webhook_hmac_secret=hmac_secret,
+        internal_api_key="int_mismatch",
+        admin_api_key="adm_mismatch",
+        db=db,
+        cipher=backend_cipher,
+        ring_client=ring_client,
+        auth_config=auth_cfg,
+        clock=clock,
+    )
+    adm = {"Authorization": "Bearer adm_mismatch"}
+
+    mismatched_vision = MultiHomeVisionRuntime(
+        db=db,
+        engine=_StandingPoseEngine(),
+        ring_client=ring_client,
+        cipher=mismatched_cipher,
+        auth_config=auth_cfg,
+        clock=clock,
+        worker_id="vision-mismatched-1",
+    )
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://backend.local"
+        ) as api:
+            r_tok = await api.post(
+                "/auth/ring/token",
+                json={"code": "ring_oneway_code_ok", "client_id": "ring_cid_mismatch"},
+            )
+            assert r_tok.status_code == 200
+            ring_acct_id = r_tok.json()["ring_account_id"]
+            hid = r_tok.json()["home_id"]
+            t_str = str(clock.now_ms())
+            nonce = compute_ring_account_link_nonce(
+                ring_account_id=ring_acct_id, time_str=t_str, hmac_secret=hmac_secret
+            )
+            assert (
+                await api.post(
+                    "/auth/ring/link/complete",
+                    json={"nonce": nonce, "time": t_str},
+                    headers={"Accept": "application/json"},
+                )
+            ).status_code == 200
+
+            cams = (await api.get(f"/v1/homes/{hid}/cameras", headers=adm)).json()["cameras"]
+            cam_id = str(cams[0]["camera_id"])
+
+            # 1. Startup verifier detects mismatched cipher and accepts matching backend cipher
+            assert await verify_vision_token_cipher(db, mismatched_cipher) is not None
+            assert await verify_vision_token_cipher(db, backend_cipher) is None
+
+            # 2. If mismatched worker executes a job, it surfaces `token_key_mismatch` (not opaque `token_error`)
+            queue = DurableJobQueue(is_postgres=False)
+            async with db.session() as session, session.begin():
+                bad_job_id = await queue.enqueue_job(
+                    session,
+                    home_id=hid,
+                    camera_id=cam_id,
+                    job_type="snapshot_watch",
+                    payload={"requested_by": "dashboard_probe"},
+                    now_ms=clock.now_ms(),
+                )
+            await mismatched_vision.process_one_job()
+            await mismatched_vision.record_heartbeat()
+
+            async with db.session() as session:
+                bad_job = await session.get(VisionJobRow, bad_job_id)
+            assert bad_job is not None
+            assert bad_job.last_error is not None
+            assert "token_key_mismatch" in bad_job.last_error
+            assert "HEARTHGUARD_TOKEN_ENCRYPTION_KEYS" in bad_job.last_error
+
+            # 3. Backend treats token_cipher_ok=False vision worker as offline and runs embedded fallback cleanly
+            ing = (await api.get(f"/v1/homes/{hid}/ingestion", headers=adm)).json()
+            assert ing["worker_health"]["vision"]["online"] is False
+            assert ing["worker_health"]["vision"]["details"]["token_cipher_ok"] is False
+
+            r_probe = await api.post(f"/v1/homes/{hid}/cameras/{cam_id}/probe", headers=adm)
+            assert r_probe.status_code == 200
+            pj = r_probe.json()
+            assert pj["has_live_frame"] is True
+            assert pj["locked_by"] == "backend-fallback-vision"
+    finally:
+        await mismatched_vision.aclose()
+        await ring_http.aclose()
+        await db.dispose()
+
+
+async def test_ring_client_retries_transient_connect_error_on_whep() -> None:
+    attempts = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise httpx.ConnectError(
+                "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: "
+                "Hostname mismatch, certificate is not valid for 'api.amazonvision.com'."
+            )
+        return httpx.Response(
+            201,
+            headers={"Location": "/v1/devices/cam_1/media/streaming/whep/sessions/sess_ok"},
+            text="v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=sendonly\r\n",
+            request=request,
+        )
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    ring_client = RingPartnerClient(
+        http_client=http_client,
+        max_retries=2,
+        base_backoff_sec=0.001,
+    )
+    try:
+        sess = await ring_client.create_whep_session(
+            "tok_live_123",
+            "cam_1",
+            offer_sdp="v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n",
+        )
+        assert attempts == 2
+        assert sess.session_url.endswith("/whep/sessions/sess_ok")
+        assert "m=video" in sess.answer_sdp
+    finally:
+        await http_client.aclose()

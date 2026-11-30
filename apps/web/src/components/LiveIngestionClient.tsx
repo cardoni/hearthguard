@@ -246,6 +246,11 @@ export function LiveIngestionClient() {
               {visionWorker?.age_sec !== null && visionWorker?.age_sec !== undefined
                 ? `${visionWorker.age_sec}s`
                 : "Standby"}
+              {visionDetails.token_cipher_ok === false && typeof visionDetails.note === "string" && (
+                <div style={{ color: "#fbbf24", marginTop: "0.25rem" }}>
+                  {visionDetails.note}
+                </div>
+              )}
             </div>
           </div>
 

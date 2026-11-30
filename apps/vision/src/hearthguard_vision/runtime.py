@@ -29,7 +29,7 @@ from sqlalchemy import delete, select
 
 from hearthguard_core.clock import Clock, SystemClock
 from hearthguard_core.config import CameraConfig, DetectionThresholds, HomeConfig
-from hearthguard_core.crypto import TokenCipher, generate_encryption_key_b64
+from hearthguard_core.crypto import TokenCipher, TokenCryptoError
 from hearthguard_core.db.models import (
     CameraLiveFrameRow,
     CameraRow,
@@ -53,7 +53,11 @@ from hearthguard_core.schemas import (
     TelemetryEvent,
     ZonePolygon,
 )
-from hearthguard_ring_client.auth import RingAuthConfig, RingUnauthorizedError
+from hearthguard_ring_client.auth import (
+    RingAuthConfig,
+    RingRefreshGrantRevokedError,
+    RingUnauthorizedError,
+)
 from hearthguard_ring_client.ring_partner import (
     RingPartnerClient,
     RtspsAuthStrategy,
@@ -390,6 +394,7 @@ class MultiHomeVisionRuntime:
         self._snapshot_providers: dict[str, PowerAwareSnapshotProvider] = {}
         self._history_poller = HistoryEventPoller(ring_client)
         self._homes: dict[str, _HomePipelineEntry] = {}
+        self._token_cipher_ok: bool = True
         self.jobs_processed_total: int = 0
 
     @property
@@ -483,6 +488,14 @@ class MultiHomeVisionRuntime:
 
         return entry.pipeline
 
+    def _is_ring_oauth_configured(self) -> bool:
+        return (
+            bool(self._auth_config.client_id.strip())
+            and self._auth_config.client_id != "unconfigured_client_id"
+            and bool(self._auth_config.client_secret.strip())
+            and self._auth_config.client_secret != "unconfigured_client_secret"
+        )
+
     async def _read_ring_access_token(self, ring_account_id: str) -> tuple[str, int]:
         """Decrypt active Ring access token from DB, rotating under advisory lock if expiring."""
         from hearthguard_backend.token_refresher import RefreshStatus, RingTokenRefresher
@@ -495,7 +508,11 @@ class MultiHomeVisionRuntime:
             clock=self._clock,
         )
         tok = await refresher.read_access_token(ring_account_id)
-        if tok.expires_at_ms <= self._clock.now_ms() + 60_000:
+        if tok.auth_status != "ACTIVE":
+            raise RingRefreshGrantRevokedError(
+                f"Ring account '{ring_account_id}' status is {tok.auth_status}"
+            )
+        if tok.expires_at_ms <= self._clock.now_ms() + 60_000 and self._is_ring_oauth_configured():
             outcome = await refresher.refresh_account_locked(
                 ring_account_id,
                 force=False,
@@ -506,6 +523,10 @@ class MultiHomeVisionRuntime:
                 and outcome.access_token
             ):
                 return outcome.access_token, outcome.token_version
+            if outcome.status == RefreshStatus.REVOKED_NEEDS_REAUTH:
+                raise RingRefreshGrantRevokedError(
+                    outcome.error or f"Ring account '{ring_account_id}' requires re-authentication"
+                )
         return tok.access_token, tok.token_version
 
     async def _recover_ring_token_401(
@@ -520,6 +541,13 @@ class MultiHomeVisionRuntime:
             auth_config=self._auth_config,
             clock=self._clock,
         )
+        current = await refresher.read_access_token(ring_account_id)
+        if current.auth_status != "ACTIVE":
+            return None
+        if current.token_version > failed_version:
+            return current.access_token
+        if not self._is_ring_oauth_configured():
+            return None
         outcome = await refresher.recover_after_401(
             ring_account_id, failed_token_version=failed_version
         )
@@ -548,14 +576,43 @@ class MultiHomeVisionRuntime:
 
         try:
             access_token, token_ver = await self._read_ring_access_token(ring_account_id)
+            self._token_cipher_ok = True
+        except TokenCryptoError as exc:
+            self._token_cipher_ok = False
+            logger.error(
+                "vision_ring_token_crypto_mismatch",
+                camera_id=job.camera_id,
+                ring_account_id=ring_account_id,
+                configured_primary_kid=self._cipher.primary_kid,
+                error=str(exc),
+                note="Ensure HEARTHGUARD_TOKEN_ENCRYPTION_KEYS matches between hearthguard-backend and hearthguard-vision.",
+            )
+            return [], "token_key_mismatch", 0.0
+        except RingRefreshGrantRevokedError as exc:
+            logger.warning(
+                "vision_ring_token_needs_reauth",
+                camera_id=job.camera_id,
+                ring_account_id=ring_account_id,
+                error=str(exc),
+            )
+            return [], "token_needs_reauth", 0.0
+        except KeyError as exc:
+            logger.warning(
+                "vision_ring_account_missing",
+                camera_id=job.camera_id,
+                ring_account_id=ring_account_id,
+                error=str(exc),
+            )
+            return [], "ring_account_missing", 0.0
         except Exception as exc:
             logger.warning(
                 "vision_ring_token_unavailable",
                 camera_id=job.camera_id,
                 ring_account_id=ring_account_id,
+                error_type=type(exc).__name__,
                 error=str(exc),
             )
-            return [], "token_error", 0.0
+            return [], f"token_error:{type(exc).__name__}", 0.0
 
         now_ms = self._clock.now_ms()
 
@@ -782,10 +839,32 @@ class MultiHomeVisionRuntime:
                 emitted.extend(runtime.state_machine.on_motion_trigger(ev_ts, "human"))
             frames, source_kind, egress_mb = await self._fetch_live_frames_for_job(job)
             if not frames:
-                diag_note = (
-                    f"No frame available from Ring ({source_kind}). "
-                    "Use 'Live Camera Stream (WebRTC)' or trigger motion in front of the camera."
-                )
+                if source_kind == "token_key_mismatch":
+                    diag_note = (
+                        "Cannot decrypt Ring OAuth token (token_key_mismatch). "
+                        "Set identical HEARTHGUARD_TOKEN_ENCRYPTION_KEYS on hearthguard-vision "
+                        "and hearthguard-backend (or re-link Ring if an ephemeral key was used)."
+                    )
+                elif source_kind == "token_needs_reauth":
+                    diag_note = (
+                        "Ring account requires re-authentication (token_needs_reauth). "
+                        "Re-link your Ring account from the Ring app or Overview."
+                    )
+                elif source_kind == "ring_account_missing":
+                    diag_note = (
+                        "Linked Ring account record was not found (ring_account_missing). "
+                        "Re-sync or re-link your Ring account."
+                    )
+                elif source_kind == "unauthorized":
+                    diag_note = (
+                        "Ring rejected the access token (unauthorized). "
+                        "Re-link your Ring account or verify RING_CLIENT_ID/RING_CLIENT_SECRET."
+                    )
+                else:
+                    diag_note = (
+                        f"No frame available from Ring ({source_kind}). "
+                        "Use 'Live Stream (WebRTC)' or trigger motion in front of the camera."
+                    )
             overlay_b64, last_count, last_ms, total_ms, frame_events = await asyncio.to_thread(
                 self._run_frames_sync,
                 pipeline=pipeline,
@@ -1114,6 +1193,7 @@ class MultiHomeVisionRuntime:
             "model_name": self.model_name,
             "jobs_processed": self.jobs_processed_total,
             "homes_loaded": len(self._homes),
+            "token_cipher_ok": self._token_cipher_ok,
         }
         async with self._db.session() as session, session.begin():
             row = await session.get(DeadManHeartbeatRow, "hearthguard-vision")
@@ -1153,12 +1233,23 @@ class MultiHomeVisionRuntime:
         for cam, acct in cam_rows:
             try:
                 tok, _ = await self._read_ring_access_token(acct.ring_account_id)
+                self._token_cipher_ok = True
                 triggers = await self._history_poller.poll_human_triggers(
                     access_token=tok,
                     device_id=cam.camera_id,
                     home_id=cam.home_id,
                     org_id=cam.org_id,
                 )
+            except TokenCryptoError as exc:
+                self._token_cipher_ok = False
+                logger.warning(
+                    "vision_history_poll_token_key_mismatch",
+                    camera_id=cam.camera_id,
+                    ring_account_id=acct.ring_account_id,
+                    configured_primary_kid=self._cipher.primary_kid,
+                    error=str(exc),
+                )
+                continue
             except Exception as exc:
                 logger.debug(
                     "vision_history_poll_skipped",
@@ -1242,6 +1333,61 @@ def _resolve_backend_url_from_env() -> str:
     return "http://localhost:8080"
 
 
+async def verify_vision_token_cipher(db: DatabaseManager, cipher: TokenCipher) -> str | None:
+    """Verify `cipher` can decrypt active `RingAccountRow` tokens; returns safe error detail or None."""
+    async with db.session() as session:
+        rows = list(
+            (
+                await session.execute(
+                    select(RingAccountRow)
+                    .where(RingAccountRow.auth_status == "ACTIVE")
+                    .order_by(RingAccountRow.updated_at_ms.desc())
+                    .limit(5)
+                )
+            ).scalars()
+        )
+    for row in rows:
+        try:
+            cipher.decrypt(row.access_token_enc, kid=row.token_kid, aad=row.ring_account_id)
+        except TokenCryptoError as exc:
+            return f"token_kid={row.token_kid} ({exc})"
+    return None
+
+
+async def _record_vision_standby_heartbeat(
+    db: DatabaseManager,
+    *,
+    model_name: str,
+    status_code: str,
+    note: str,
+) -> None:
+    """Mark vision worker in standby (`last_heartbeat_ms=0`, `token_cipher_ok=False`) so backend fallback handles jobs."""
+    details = {
+        "status": status_code,
+        "model_name": model_name,
+        "token_cipher_ok": False,
+        "note": note,
+    }
+    try:
+        async with db.session() as session, session.begin():
+            row = await session.get(DeadManHeartbeatRow, "hearthguard-vision")
+            if row is None:
+                session.add(
+                    DeadManHeartbeatRow(
+                        service_name="hearthguard-vision",
+                        last_heartbeat_ms=0,
+                        external_ping_ok=False,
+                        details_json=json.dumps(details),
+                    )
+                )
+            else:
+                row.last_heartbeat_ms = 0
+                row.external_ping_ok = False
+                row.details_json = json.dumps(details)
+    except Exception as exc:
+        logger.warning("vision_standby_heartbeat_write_failed", error=str(exc))
+
+
 async def _async_daemon_main() -> None:
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -1249,11 +1395,12 @@ async def _async_daemon_main() -> None:
         loop.add_signal_handler(sig, stop_event.set)
 
     engine = load_pose_engine_from_env()
+    model_name = str(getattr(engine, "_model_name", getattr(engine, "model_name", "onnx")))
     database_url = os.environ.get("DATABASE_URL", "").strip()
     if not database_url:
         logger.warning(
             "vision_worker_awaiting_database_url",
-            model_name=getattr(engine, "_model_name", getattr(engine, "model_name", "onnx")),
+            model_name=model_name,
             note="Set DATABASE_URL secret on hearthguard-vision to consume Postgres vision_jobs directly.",
         )
         while not stop_event.is_set():
@@ -1264,13 +1411,70 @@ async def _async_daemon_main() -> None:
         return
 
     db = DatabaseManager(database_url, pool_size=2, max_overflow=2, pool_timeout=2.0)
-    cipher = (
-        TokenCipher.from_env()
-        if os.environ.get("HEARTHGUARD_TOKEN_ENCRYPTION_KEYS", "").strip()
-        else TokenCipher.from_b64_keyring(
-            {"ephemeral": generate_encryption_key_b64()}, primary_kid="ephemeral"
+    if not os.environ.get("HEARTHGUARD_TOKEN_ENCRYPTION_KEYS", "").strip():
+        note = (
+            "Set HEARTHGUARD_TOKEN_ENCRYPTION_KEYS on hearthguard-vision matching "
+            "hearthguard-backend so vision can decrypt Ring OAuth tokens. "
+            "Standing by so backend embedded fallback can process Ring jobs."
         )
-    )
+        logger.error(
+            "vision_worker_awaiting_token_encryption_key", model_name=model_name, note=note
+        )
+        await _record_vision_standby_heartbeat(
+            db,
+            model_name=model_name,
+            status_code="awaiting_token_encryption_key",
+            note=note,
+        )
+        try:
+            while not stop_event.is_set():
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=60.0)
+                except TimeoutError:
+                    logger.warning(
+                        "vision_worker_standby_heartbeat",
+                        status="awaiting_token_encryption_key",
+                    )
+        finally:
+            await db.dispose()
+        return
+
+    cipher = TokenCipher.from_env()
+    while not stop_event.is_set():
+        try:
+            mismatch = await verify_vision_token_cipher(db, cipher)
+        except Exception as exc:
+            logger.warning("vision_token_cipher_check_error", error=str(exc))
+            mismatch = None
+        if mismatch is None:
+            break
+        note = (
+            f"HEARTHGUARD_TOKEN_ENCRYPTION_KEYS on hearthguard-vision cannot decrypt active Ring "
+            f"tokens ({mismatch}). Set the exact same key as hearthguard-backend. "
+            "Standing by so backend embedded fallback can process Ring jobs."
+        )
+        logger.error(
+            "vision_worker_token_key_mismatch",
+            model_name=model_name,
+            configured_primary_kid=cipher.primary_kid,
+            detail=mismatch,
+            note=note,
+        )
+        await _record_vision_standby_heartbeat(
+            db,
+            model_name=model_name,
+            status_code="token_key_mismatch",
+            note=note,
+        )
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=60.0)
+        except TimeoutError:
+            continue
+
+    if stop_event.is_set():
+        await db.dispose()
+        return
+
     scopes_raw = os.environ.get("RING_OAUTH_SCOPES", "").strip()
     auth_config = RingAuthConfig(
         client_id=os.environ.get("RING_CLIENT_ID", "unconfigured_client_id"),
