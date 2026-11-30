@@ -70,11 +70,17 @@ class PowerSource(StrEnum):
 
 
 class ZoneType(StrEnum):
-    """Semantic per-camera polygons drawn during onboarding."""
+    """Behavior of a polygon drawn during onboarding.
+
+    ``bed`` and ``couch_chair`` are the only surfaces where lying down is expected.
+    ``seating`` names a chair or wheelchair and does not suppress fall detection.
+    Doorway values are ankle thresholds, not room categories.
+    """
 
     FLOOR = "floor"
     BED = "bed"
     COUCH_CHAIR = "couch_chair"
+    SEATING = "seating"
     EXIT_DOORWAY = "exit_doorway"
     BATHROOM_DOOR = "bathroom_door"
     ENTRY_DOOR = "entry_door"

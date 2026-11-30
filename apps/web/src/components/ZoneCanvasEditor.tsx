@@ -8,40 +8,49 @@ import {
   type CameraSummary,
   type Point2D,
   type ZonePolygon,
-  type ZoneType,
   fetchHomeCameras,
   fetchHomeLiveIngestion,
   probeHomeCameraNow,
   saveCameraZones,
 } from "@/lib/api";
+import {
+  type ZonePresetId,
+  ZONE_PRESET_GROUPS,
+  behaviorLabel,
+  suggestZoneLabel,
+  zoneDrawColor,
+  zonePresetById,
+} from "@/lib/zonePresets";
 
-const ZONE_META: Record<ZoneType, { label: string; color: string; tip: string }> = {
-  bed: {
-    label: "Bed",
-    color: "#38bdf8",
-    tip: "Outline the elevated mattress surface so lying in bed is never flagged as a fall.",
-  },
-  couch_chair: {
-    label: "Couch / Chair",
-    color: "#2dd4bf",
-    tip: "Outline couches and recliners where resting horizontally is normal.",
-  },
-  exit_doorway: {
-    label: "Room Exit Doorway",
-    color: "#4ade80",
-    tip: "Draw on the FLOOR threshold where ankles/feet cross when leaving this room.",
-  },
-  bathroom_door: {
-    label: "Bathroom Doorway",
-    color: "#fb923c",
-    tip: "Draw on the FLOOR threshold leading into the bathroom to drive solo dwell timers.",
-  },
-  entry_door: {
-    label: "Home Entry Door",
-    color: "#fbbf24",
-    tip: "Draw on the FLOOR inside the front entry door for Away mode and caregiver visit logs.",
-  },
-};
+function ZoneTypeSelect({
+  value,
+  onChange,
+}: {
+  value: ZonePresetId;
+  onChange: (next: ZonePresetId) => void;
+}) {
+  return (
+    <label htmlFor="zone-type-select">
+      <span className="muted">Zone Type</span>
+      <select
+        id="zone-type-select"
+        className="field-input"
+        value={value}
+        onChange={(event) => onChange(event.target.value as ZonePresetId)}
+      >
+        {ZONE_PRESET_GROUPS.map((group) => (
+          <optgroup key={group.id} label={group.label}>
+            {group.presets.map((preset) => (
+              <option key={preset.id} value={preset.id}>
+                {preset.optionLabel}
+              </option>
+            ))}
+          </optgroup>
+        ))}
+      </select>
+    </label>
+  );
+}
 
 export function ZoneCanvasEditor() {
   const { activeHomeId, activeHome, accessToken, principal, refreshSession } = useAuth();
@@ -54,8 +63,10 @@ export function ZoneCanvasEditor() {
   const [bgFrameB64, setBgFrameB64] = useState<string | null>(null);
   const [bgTick, setBgTick] = useState(0);
 
-  const [selectedType, setSelectedType] = useState<ZoneType>("bed");
-  const [zoneName, setZoneName] = useState("Main Bed");
+  const [selectedPresetId, setSelectedPresetId] = useState<ZonePresetId>("bed");
+  const [zoneName, setZoneName] = useState("");
+  const labelTouchedRef = useRef(false);
+  const suggestionRef = useRef("");
   const [draftPoints, setDraftPoints] = useState<Point2D[]>([]);
   const [kbdX, setKbdX] = useState("0.25");
   const [kbdY, setKbdY] = useState("0.60");
@@ -68,6 +79,8 @@ export function ZoneCanvasEditor() {
   const canWrite = Boolean(principal?.can_write);
   const effectiveCameraId = cameraId === "__custom__" ? customCamId.trim() : cameraId;
   const selectedCamObj = cameras.find((c) => c.camera_id === cameraId);
+  const selectedPreset = zonePresetById(selectedPresetId);
+  const roomName = cameraId === "__custom__" ? "" : (selectedCamObj?.room_name ?? "");
 
   const loadCamerasAndFrames = useCallback(async () => {
     if (!activeHomeId || !accessToken) return;
@@ -126,6 +139,19 @@ export function ZoneCanvasEditor() {
     }
   }, [cameraId, cameras, activeHomeId, accessToken]);
 
+  // Keep the label aligned with the camera room and preset until the user edits it.
+  useEffect(() => {
+    const next = suggestZoneLabel(
+      roomName,
+      selectedPreset.label,
+      zones.map((zone) => zone.name),
+    );
+    suggestionRef.current = next;
+    if (!labelTouchedRef.current) {
+      setZoneName(next);
+    }
+  }, [roomName, selectedPreset.label, zones]);
+
   // Decode base64 background image into HTMLImageElement for canvas rendering
   useEffect(() => {
     if (!bgFrameB64) {
@@ -177,7 +203,7 @@ export function ZoneCanvasEditor() {
     for (const z of zones) {
       const first = z.points[0];
       if (!first) continue;
-      const meta = ZONE_META[z.zone_type] ?? ZONE_META.bed;
+      const color = zoneDrawColor(z.zone_type);
       ctx.beginPath();
       ctx.moveTo(first.x * w, first.y * h);
       for (let i = 1; i < z.points.length; i++) {
@@ -185,21 +211,23 @@ export function ZoneCanvasEditor() {
         if (pt) ctx.lineTo(pt.x * w, pt.y * h);
       }
       ctx.closePath();
-      ctx.fillStyle = `${meta.color}38`;
+      ctx.fillStyle = `${color}38`;
       ctx.fill();
-      ctx.strokeStyle = meta.color;
+      ctx.strokeStyle = color;
       ctx.lineWidth = 2.5;
       ctx.stroke();
 
-      ctx.fillStyle = "#0b1120";
-      ctx.fillRect(first.x * w + 4, Math.max(2, first.y * h + 2), 165, 20);
-      ctx.fillStyle = "#f8fafc";
+      const caption = `${z.name} (${behaviorLabel(z.zone_type)})`;
       ctx.font = "bold 12px sans-serif";
-      ctx.fillText(`${z.name} (${z.zone_type})`, first.x * w + 8, Math.max(16, first.y * h + 16));
+      const captionWidth = Math.min(ctx.measureText(caption).width + 12, w - first.x * w - 8);
+      ctx.fillStyle = "#0b1120";
+      ctx.fillRect(first.x * w + 4, Math.max(2, first.y * h + 2), Math.max(24, captionWidth), 20);
+      ctx.fillStyle = "#f8fafc";
+      ctx.fillText(caption, first.x * w + 8, Math.max(16, first.y * h + 16));
     }
 
     if (draftPoints.length > 0) {
-      const meta = ZONE_META[selectedType];
+      const color = zoneDrawColor(selectedPreset.zoneType);
       const first = draftPoints[0];
       if (first) {
         ctx.beginPath();
@@ -208,18 +236,18 @@ export function ZoneCanvasEditor() {
           const pt = draftPoints[i];
           if (pt) ctx.lineTo(pt.x * w, pt.y * h);
         }
-        ctx.strokeStyle = meta.color;
+        ctx.strokeStyle = color;
         ctx.lineWidth = 2;
         ctx.stroke();
       }
       for (const pt of draftPoints) {
         ctx.beginPath();
         ctx.arc(pt.x * w, pt.y * h, 5, 0, Math.PI * 2);
-        ctx.fillStyle = meta.color;
+        ctx.fillStyle = color;
         ctx.fill();
       }
     }
-  }, [zones, draftPoints, selectedType, bgTick]);
+  }, [zones, draftPoints, selectedPreset.zoneType, bgTick]);
 
   function handleCanvasClick(event: MouseEvent<HTMLCanvasElement>) {
     const canvas = canvasRef.current;
@@ -259,10 +287,11 @@ export function ZoneCanvasEditor() {
     }
     const newZone: ZonePolygon = {
       zone_id: `zone_${Date.now()}`,
-      name: zoneName.trim() || ZONE_META[selectedType].label,
-      zone_type: selectedType,
+      name: zoneName.trim() || suggestionRef.current || selectedPreset.label,
+      zone_type: selectedPreset.zoneType,
       points: draftPoints,
     };
+    labelTouchedRef.current = false;
     setZones((prev) => [...prev, newZone]);
     setDraftPoints([]);
     setStatusMsg(`Added '${newZone.name}' (${newZone.zone_type}). Click Save Zones below to persist.`);
@@ -311,7 +340,7 @@ export function ZoneCanvasEditor() {
   return (
     <AuthenticatedPageGate
       pageTitle="Camera Zone Editor"
-      pageDescription="Outline beds, couches, and floor doorway thresholds directly over your face-blurred camera view."
+      pageDescription="Outline beds, couches, chairs, and floor doorway thresholds on your face-blurred camera view. Chairs do not suppress fall alerts."
     >
       <section aria-labelledby="zones-heading">
         <div className="page-header">
@@ -386,7 +415,17 @@ export function ZoneCanvasEditor() {
               </select>
             </label>
 
-            {cameraId === "__custom__" ? (
+            <ZoneTypeSelect
+              value={selectedPresetId}
+              onChange={(next) => {
+                labelTouchedRef.current = false;
+                setSelectedPresetId(next);
+              }}
+            />
+          </div>
+
+          <div className="actions-grid two-col">
+            {cameraId === "__custom__" && (
               <label htmlFor="zone-custom-camera-id">
                 <span className="muted">New Camera ID</span>
                 <input
@@ -396,51 +435,8 @@ export function ZoneCanvasEditor() {
                   value={customCamId}
                   onChange={(e) => setCustomCamId(e.target.value)}
                   placeholder="e.g. cam_living_room"
+                  autoComplete="off"
                 />
-              </label>
-            ) : (
-              <label htmlFor="zone-type-select">
-                <span className="muted">Zone Type</span>
-                <select
-                  id="zone-type-select"
-                  className="field-input"
-                  value={selectedType}
-                  onChange={(e) => {
-                    const next = e.target.value as ZoneType;
-                    setSelectedType(next);
-                    setZoneName(ZONE_META[next].label);
-                  }}
-                >
-                  {(Object.keys(ZONE_META) as ZoneType[]).map((zt) => (
-                    <option key={zt} value={zt}>
-                      {ZONE_META[zt].label} ({zt})
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-          </div>
-
-          <div className="actions-grid two-col">
-            {cameraId === "__custom__" && (
-              <label htmlFor="zone-type-select-custom">
-                <span className="muted">Zone Type</span>
-                <select
-                  id="zone-type-select-custom"
-                  className="field-input"
-                  value={selectedType}
-                  onChange={(e) => {
-                    const next = e.target.value as ZoneType;
-                    setSelectedType(next);
-                    setZoneName(ZONE_META[next].label);
-                  }}
-                >
-                  {(Object.keys(ZONE_META) as ZoneType[]).map((zt) => (
-                    <option key={zt} value={zt}>
-                      {ZONE_META[zt].label} ({zt})
-                    </option>
-                  ))}
-                </select>
               </label>
             )}
             <label htmlFor="zone-label-input">
@@ -450,13 +446,22 @@ export function ZoneCanvasEditor() {
                 type="text"
                 className="field-input"
                 value={zoneName}
-                onChange={(e) => setZoneName(e.target.value)}
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setZoneName(next);
+                  labelTouchedRef.current = next.trim() !== suggestionRef.current.trim();
+                }}
               />
             </label>
           </div>
 
           <p className="muted" style={{ marginTop: "0.75rem" }}>
-            <strong>Tip:</strong> {ZONE_META[selectedType].tip}
+            These choices change detection. The label is the name your family sees.
+          </p>
+          <p className="muted" style={{ marginTop: "0.35rem" }}>
+            <strong>Tip:</strong> {selectedPreset.tip}
           </p>
 
           <canvas
@@ -574,7 +579,10 @@ export function ZoneCanvasEditor() {
                   }}
                 >
                   <span>
-                    <strong>{z.name}</strong> (<code>{z.zone_type}</code>, {z.points.length} pts)
+                    <strong>{z.name}</strong>{" "}
+                    <span className="muted">
+                      · {behaviorLabel(z.zone_type)} · {z.points.length} pts
+                    </span>
                   </span>
                   {canWrite && (
                     <button

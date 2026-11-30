@@ -35,6 +35,7 @@ _COCO_EDGES: tuple[tuple[int, int], ...] = (
 _ZONE_COLORS_BGR: dict[ZoneType, tuple[int, int, int]] = {
     ZoneType.BED: (220, 150, 60),
     ZoneType.COUCH_CHAIR: (190, 140, 90),
+    ZoneType.SEATING: (252, 132, 192),
     ZoneType.EXIT_DOORWAY: (80, 200, 120),
     ZoneType.BATHROOM_DOOR: (200, 120, 220),
     ZoneType.ENTRY_DOOR: (80, 220, 220),

@@ -5,6 +5,7 @@ export type AckAction = "i_have_got_it" | "false_alarm" | "called_911";
 export type ZoneType =
   | "bed"
   | "couch_chair"
+  | "seating"
   | "exit_doorway"
   | "bathroom_door"
   | "entry_door";

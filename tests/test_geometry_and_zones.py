@@ -133,6 +133,37 @@ def test_ground_plane_calibrator_learns_perspective_height_and_wide_angle_tilt()
     assert math.isclose(tilt_left, -16.0, abs_tol=2.5)
 
 
+def test_seating_zone_does_not_suppress_a_horizontal_person() -> None:
+    """Chairs are labeled places. Lying across one is still an open-floor fall."""
+    chair = ZonePolygon(
+        zone_id="z_chair",
+        name="Kitchen/Dining Room Dining Chair",
+        zone_type=ZoneType.SEATING,
+        points=[
+            Point2D(x=0.10, y=0.40),
+            Point2D(x=0.55, y=0.40),
+            Point2D(x=0.55, y=0.70),
+            Point2D(x=0.10, y=0.70),
+        ],
+    )
+    couch = ZonePolygon(
+        zone_id="z_couch",
+        name="Living Room Couch",
+        zone_type=ZoneType.COUCH_CHAIR,
+        points=list(chair.points),
+    )
+    cal = GroundPlaneCalibrator()
+    on_surface = BoundingBox(x1=0.18, y1=0.46, x2=0.48, y2=0.60)
+
+    on_chair = ZoneClassifier([chair], cal).classify(on_surface, None, is_horizontal=True)
+    assert on_chair.primary_zone == ZoneType.FLOOR
+    assert not on_chair.on_elevated_furniture
+
+    on_couch = ZoneClassifier([couch], cal).classify(on_surface, None, is_horizontal=True)
+    assert on_couch.primary_zone == ZoneType.COUCH_CHAIR
+    assert on_couch.on_elevated_furniture
+
+
 def test_point_in_polygon_basic() -> None:
     sq = ZonePolygon(
         zone_id="sq",
