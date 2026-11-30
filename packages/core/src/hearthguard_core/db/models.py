@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import BigInteger, Boolean, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import BigInteger, Boolean, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -400,6 +400,103 @@ class DailyDigestRow(Base):
     metrics_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     delivered_channels_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     sent_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class HomeAccessTokenRow(Base):
+    """Scoped per-home or per-org bearer token for strict multi-tenant API isolation."""
+
+    __tablename__ = "home_access_tokens"
+    __table_args__ = (
+        Index("ux_home_access_tokens_hash", "token_hash_sha256", unique=True),
+        Index("ix_home_access_tokens_scope", "org_id", "home_id"),
+    )
+
+    token_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    home_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("homes.home_id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    org_id: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="family_default", index=True
+    )
+    role: Mapped[str] = mapped_column(String(24), nullable=False, default="family_admin")
+    label: Mapped[str] = mapped_column(String(128), nullable=False)
+    token_prefix: Mapped[str] = mapped_column(String(24), nullable=False)
+    token_hash_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    revoked_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    last_used_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    created_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class HomeEntitlementRow(Base):
+    """Dual-mode billing & subscription entitlement per home (ADR-004 SubscriptionGate)."""
+
+    __tablename__ = "home_entitlements"
+
+    home_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("homes.home_id", ondelete="CASCADE"), primary_key=True
+    )
+    org_id: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="family_default", index=True
+    )
+    billing_provider: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="standalone_stripe"
+    )
+    plan_tier: Mapped[str] = mapped_column(String(32), nullable=False, default="trial")
+    entitlement_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="TRIALING", index=True
+    )
+    external_subscription_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    max_cameras: Mapped[int] = mapped_column(Integer, nullable=False, default=8)
+    monthly_price_cents: Mapped[int] = mapped_column(Integer, nullable=False, default=1499)
+    trial_ends_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    current_period_end_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    created_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class UsageTelemetryRow(Base):
+    """Per-home monthly compute, RTSPS egress, SMS, voice, and VLM COGS metering."""
+
+    __tablename__ = "usage_telemetry"
+    __table_args__ = (
+        Index("ux_usage_telemetry_home_month", "home_id", "billing_month", unique=True),
+    )
+
+    usage_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    home_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("homes.home_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    org_id: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="family_default", index=True
+    )
+    billing_month: Mapped[str] = mapped_column(String(10), nullable=False)
+    inference_frames: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    inference_cpu_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    rtsps_egress_mb: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    snapshot_fetches: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    sms_segments: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    voice_minutes: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    vlm_calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class ConsentRecordRow(Base):
+    """Immutable resident consent, caregiver notice, privacy policy, and ToS acknowledgement log."""
+
+    __tablename__ = "consent_records"
+    __table_args__ = (Index("ix_consent_home_type", "home_id", "consent_type"),)
+
+    consent_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    home_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("homes.home_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    consent_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    policy_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    accepted_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    accepted_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    revoked_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 def row_to_dict(row: Base) -> dict[str, Any]:

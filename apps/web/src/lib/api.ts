@@ -88,6 +88,54 @@ export interface DailyDigestSummary {
   sent_at_ms: number;
 }
 
+export interface HomeEntitlementSummary {
+  home_id: string;
+  allowed: boolean;
+  billing_provider: string;
+  plan_tier: string;
+  entitlement_status: string;
+  max_cameras: number;
+  monthly_price_cents: number;
+  reason: string;
+}
+
+export interface HomeCostTelemetry {
+  home_id: string;
+  org_id: string;
+  billing_month: string;
+  inference_frames: number;
+  inference_cpu_ms: number;
+  rtsps_egress_mb: number;
+  snapshot_fetches: number;
+  sms_segments: number;
+  voice_minutes: number;
+  vlm_calls: number;
+  compute_usd: number;
+  egress_usd: number;
+  messaging_usd: number;
+  vlm_usd: number;
+  total_estimated_usd: number;
+  target_monthly_cogs_usd: number;
+  within_budget: boolean;
+  budget_utilization_pct: number;
+}
+
+export type ConsentType =
+  | "resident_monitoring"
+  | "caregiver_notice"
+  | "privacy_policy"
+  | "terms_of_service";
+
+export interface ConsentRecordSummary {
+  consent_id: string;
+  consent_type: ConsentType | string;
+  policy_version: string;
+  accepted_by: string;
+  accepted_at_ms: number;
+  revoked_at_ms: number | null;
+  notes: string | null;
+}
+
 export function getApiBaseUrl(): string {
   return (process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8080").replace(/\/+$/, "");
 }
@@ -167,32 +215,76 @@ export async function setHomeAwayOverride(
 
 export async function fetchHomeDashboard(
   homeId: string,
-  adminKey: string
+  accessToken: string
 ): Promise<{
   state: HomeStateSummary;
   cameras: CameraSummary[];
   visits: CaregiverVisitSummary[];
   digests: DailyDigestSummary[];
+  entitlement: HomeEntitlementSummary;
+  costTelemetry: HomeCostTelemetry;
 }> {
-  const h = adminHeaders(adminKey);
+  const h = adminHeaders(accessToken);
   const enc = encodeURIComponent(homeId);
-  const [stRes, camRes, visRes, digRes] = await Promise.all([
+  const [stRes, camRes, visRes, digRes, entRes, costRes] = await Promise.all([
     fetch(`${getApiBaseUrl()}/v1/homes/${enc}/state`, { headers: h, cache: "no-store" }),
     fetch(`${getApiBaseUrl()}/v1/homes/${enc}/cameras`, { headers: h, cache: "no-store" }),
     fetch(`${getApiBaseUrl()}/v1/homes/${enc}/visits`, { headers: h, cache: "no-store" }),
     fetch(`${getApiBaseUrl()}/v1/homes/${enc}/digests`, { headers: h, cache: "no-store" }),
+    fetch(`${getApiBaseUrl()}/v1/homes/${enc}/entitlement`, { headers: h, cache: "no-store" }),
+    fetch(`${getApiBaseUrl()}/v1/homes/${enc}/cost-telemetry`, { headers: h, cache: "no-store" }),
   ]);
-  if (!stRes.ok || !camRes.ok || !visRes.ok || !digRes.ok) {
-    throw new Error("Unauthorized or backend unreachable. Check Home ID and Admin API Key.");
+  if (!stRes.ok || !camRes.ok || !visRes.ok || !digRes.ok || !entRes.ok || !costRes.ok) {
+    throw new Error("Unauthorized or backend unreachable. Check Home ID and Access Token.");
   }
   const state = (await stRes.json()) as HomeStateSummary;
   const camerasJson = (await camRes.json()) as { cameras: CameraSummary[] };
   const visitsJson = (await visRes.json()) as { visits: CaregiverVisitSummary[] };
   const digestsJson = (await digRes.json()) as { digests: DailyDigestSummary[] };
+  const entitlement = (await entRes.json()) as HomeEntitlementSummary;
+  const costTelemetry = (await costRes.json()) as HomeCostTelemetry;
   return {
     state,
     cameras: camerasJson.cameras,
     visits: visitsJson.visits,
     digests: digestsJson.digests,
+    entitlement,
+    costTelemetry,
   };
+}
+
+export async function fetchHomeConsents(
+  homeId: string,
+  accessToken: string
+): Promise<ConsentRecordSummary[]> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/consents`, {
+    headers: adminHeaders(accessToken),
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(`Unable to load consent records (${res.status})`);
+  }
+  const json = (await res.json()) as { consents: ConsentRecordSummary[] };
+  return json.consents;
+}
+
+export async function recordHomeConsent(
+  homeId: string,
+  payload: {
+    consent_type: ConsentType;
+    policy_version: string;
+    accepted_by: string;
+    notes?: string;
+  },
+  accessToken: string
+): Promise<{ consent_id: string }> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/consent`, {
+    method: "POST",
+    headers: adminHeaders(accessToken),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to record consent (${res.status})`);
+  }
+  return (await res.json()) as { consent_id: string };
 }

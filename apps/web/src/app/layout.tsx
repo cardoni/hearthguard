@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next";
+import Link from "next/link";
 import type { ReactNode } from "react";
 import "./globals.css";
 
@@ -22,11 +23,26 @@ export default function RootLayout({ children }: { children: ReactNode }) {
           Skip to main content
         </a>
         <header className="site-header" role="banner">
-          <div className="container header-inner">
-            <span className="brand">HearthGuard</span>
-            <span className="privacy-pill" aria-label="Video only, zero audio capture">
-              Video-Only &bull; Faces Blurred
-            </span>
+          <div className="container">
+            <div className="header-inner">
+              <Link href="/" className="brand" style={{ color: "inherit", textDecoration: "none" }}>
+                HearthGuard
+              </Link>
+              <span className="privacy-pill" aria-label="Video only, zero audio capture">
+                Video-Only &bull; Faces Blurred
+              </span>
+            </div>
+            <nav aria-label="Primary navigation" className="nav-links">
+              <Link href="/dashboard" className="nav-link">
+                Dashboard
+              </Link>
+              <Link href="/setup/zones" className="nav-link">
+                Zones
+              </Link>
+              <Link href="/legal" className="nav-link">
+                Privacy &amp; Consent
+              </Link>
+            </nav>
           </div>
         </header>
         <main id="main-content" className="container main-content" role="main">

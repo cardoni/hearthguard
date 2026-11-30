@@ -33,6 +33,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from hearthguard_backend.ack_tokens import AckTokenError, AckTokenSigner
+from hearthguard_backend.billing import (
+    BillingEntitlementService,
+    BillingProvider,
+    EntitlementStatus,
+    PlanTier,
+)
+from hearthguard_backend.certify_preflight import evaluate_certify_preflight
+from hearthguard_backend.cost_telemetry import CostTelemetryService
 from hearthguard_backend.deadman import DeadManWatchdog
 from hearthguard_backend.debug_overlay import DEBUG_LIVE_HTML, DebugCameraFrame, DebugFrameHub
 from hearthguard_backend.digest import DailyDigestService
@@ -45,6 +53,7 @@ from hearthguard_backend.notifiers import (
     verify_twilio_signature,
 )
 from hearthguard_backend.scheduler_rules import RoutineRuleEngine
+from hearthguard_backend.tenant_auth import TenantPrincipal, TenantRole, TenantTokenService
 from hearthguard_backend.token_refresher import RefreshStatus, RingTokenRefresher
 from hearthguard_backend.visits import CaregiverVisitService
 from hearthguard_core.clock import Clock, SystemClock
@@ -54,11 +63,13 @@ from hearthguard_core.db.models import (
     CameraRow,
     CaregiverScheduleRow,
     CaregiverVisitRow,
+    ConsentRecordRow,
     ContactRow,
     DailyDigestRow,
     HomeRow,
     HomeStateRow,
     IncidentRow,
+    MediaAuditLogRow,
     TelemetryEventRow,
 )
 from hearthguard_core.db.queue import DurableJobQueue
@@ -117,6 +128,52 @@ class CaregiverScheduleCreateRequest(BaseModel):
     min_duration_minutes: int = Field(default=60, ge=10, le=720)
     alert_on_late_or_missed: bool = True
     enabled: bool = True
+
+
+class TenantTokenCreateRequest(BaseModel):
+    role: TenantRole = "family_admin"
+    label: str = Field(default="Family Token", min_length=1, max_length=128)
+    ttl_days: int | None = Field(default=90, ge=1, le=365)
+
+
+class OrgTokenCreateRequest(BaseModel):
+    org_id: str = Field(min_length=1, max_length=64)
+    label: str = Field(default="Organization Admin Token", min_length=1, max_length=128)
+    ttl_days: int | None = Field(default=90, ge=1, le=365)
+
+
+class EntitlementUpdateRequest(BaseModel):
+    org_id: str = "family_default"
+    billing_provider: BillingProvider = "standalone_stripe"
+    plan_tier: PlanTier = "family_home"
+    entitlement_status: EntitlementStatus = "ACTIVE"
+    external_subscription_id: str | None = None
+    max_cameras: int = Field(default=8, ge=1, le=64)
+    monthly_price_cents: int = Field(default=1499, ge=0, le=100_000)
+    trial_ends_at_ms: int | None = None
+    current_period_end_ms: int | None = None
+
+
+class UsageRecordRequest(BaseModel):
+    home_id: str = Field(min_length=1, max_length=64)
+    org_id: str = "family_default"
+    inference_frames: int = Field(default=0, ge=0)
+    inference_cpu_ms: int = Field(default=0, ge=0)
+    rtsps_egress_mb: float = Field(default=0.0, ge=0.0)
+    snapshot_fetches: int = Field(default=0, ge=0)
+    sms_segments: int = Field(default=0, ge=0)
+    voice_minutes: float = Field(default=0.0, ge=0.0)
+    vlm_calls: int = Field(default=0, ge=0)
+    billing_month: str | None = None
+
+
+class ConsentRecordRequest(BaseModel):
+    consent_type: str = Field(
+        pattern=r"^(resident_monitoring|caregiver_notice|privacy_policy|terms_of_service)$"
+    )
+    policy_version: str = Field(default="2026-11-v1", min_length=1, max_length=32)
+    accepted_by: str = Field(min_length=1, max_length=128)
+    notes: str | None = Field(default=None, max_length=500)
 
 
 @dataclass
@@ -287,6 +344,9 @@ def create_app(
         dispatcher=active_notifier,
         clock=active_clock,
     )
+    tenant_tokens = TenantTokenService(db=active_db, clock=active_clock)
+    billing_service = BillingEntitlementService(db=active_db, clock=active_clock)
+    cost_telemetry = CostTelemetryService(db=active_db, clock=active_clock)
     owns_watchdog = watchdog is None
     active_watchdog = watchdog or DeadManWatchdog(
         db=active_db,
@@ -365,6 +425,60 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
         require_internal_auth(authorization)
 
+    async def _authorize_home(
+        home_id: str,
+        authorization: str | None,
+        *,
+        require_write: bool,
+    ) -> TenantPrincipal:
+        if authorization:
+            parts = authorization.strip().split(None, 1)
+            if (
+                len(parts) == 2
+                and parts[0].lower() == "bearer"
+                and (parts[1].startswith("hg_home_") or parts[1].startswith("hg_org_"))
+            ):
+                await _ensure_schema()
+                principal = await tenant_tokens.verify_token(parts[1].strip())
+                if principal is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Invalid, expired, or revoked tenant token",
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
+                async with active_db.session() as session:
+                    home = await session.get(HomeRow, home_id)
+                target_org = home.org_id if home is not None else None
+                if not principal.can_access_home(
+                    home_id, target_org_id=target_org, require_write=require_write
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Forbidden: token does not grant access to this home",
+                    )
+                return principal
+
+        require_admin_auth(authorization)
+        return TenantPrincipal(
+            role="super_admin",
+            org_id=None,
+            home_id=None,
+            token_id=None,
+            label="Platform Admin",
+        )
+
+    async def require_home_read(
+        home_id: str,
+        authorization: str | None = Header(default=None, alias="Authorization"),
+    ) -> TenantPrincipal:
+        return await _authorize_home(home_id, authorization, require_write=False)
+
+    async def require_home_write(
+        home_id: str,
+        authorization: str | None = Header(default=None, alias="Authorization"),
+    ) -> TenantPrincipal:
+        return await _authorize_home(home_id, authorization, require_write=True)
+
     def _prune_expired_oauth_states(now_ms: int) -> None:
         expired = [
             key
@@ -393,7 +507,7 @@ def create_app(
         if owns_db:
             await active_db.dispose()
 
-    app = FastAPI(title="HearthGuard API", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title="HearthGuard API", version="0.4.0", lifespan=lifespan)
 
     cors_origins = [
         o.strip()
@@ -404,7 +518,7 @@ def create_app(
         CORSMiddleware,
         allow_origins=cors_origins,
         allow_credentials=False,
-        allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],
     )
 
@@ -415,6 +529,9 @@ def create_app(
     app.state.visits = visit_service
     app.state.rules = rule_engine
     app.state.digests = digest_service
+    app.state.tenant_tokens = tenant_tokens
+    app.state.billing = billing_service
+    app.state.cost_telemetry = cost_telemetry
     app.state.ack_signer = ack_signer
     app.state.watchdog = active_watchdog
     app.state.debug_hub = debug_hub
@@ -468,6 +585,7 @@ def create_app(
         if event_type == "motion_detected" and sub_type == "human" and camera_id is not None:
             job_type = "motion_human"
 
+        entitlement_blocked = False
         async with active_db.session() as session, session.begin():
             home_id = "unassigned"
             if camera_id is not None:
@@ -481,6 +599,12 @@ def create_app(
                         cam.online_status = "online"
                         cam.last_seen_at_ms = now_ms
                         cam.updated_at_ms = now_ms
+
+            if job_type is not None and home_id != "unassigned":
+                decision = await billing_service.check_home_entitlement(home_id)
+                if not decision.allowed:
+                    job_type = None
+                    entitlement_blocked = True
 
             if req_id:
                 accepted, job_id = await queue.dedupe_and_enqueue_webhook(
@@ -522,8 +646,14 @@ def create_app(
             sub_type=sub_type or None,
             camera_id=camera_id,
             job_id=job_id,
+            entitlement_blocked=entitlement_blocked,
         )
-        return {"status": "accepted", "request_id": req_id or None, "job_id": job_id}
+        return {
+            "status": "accepted",
+            "request_id": req_id or None,
+            "job_id": job_id,
+            "entitlement_blocked": entitlement_blocked,
+        }
 
     @app.get("/auth/ring/start", dependencies=[Depends(require_admin_auth)])
     async def ring_oauth_start(
@@ -665,7 +795,7 @@ def create_app(
         cameras = await _sync_account_devices(ring_account_id)
         return {"ring_account_id": ring_account_id, "cameras": cameras}
 
-    @app.get("/v1/homes/{home_id}/cameras", dependencies=[Depends(require_admin_auth)])
+    @app.get("/v1/homes/{home_id}/cameras", dependencies=[Depends(require_home_read)])
     async def list_home_cameras(home_id: str) -> dict[str, Any]:
         await _ensure_schema()
         async with active_db.session() as session:
@@ -695,7 +825,7 @@ def create_app(
 
     @app.put(
         "/v1/homes/{home_id}/cameras/{camera_id}/zones",
-        dependencies=[Depends(require_admin_auth)],
+        dependencies=[Depends(require_home_write)],
     )
     async def update_camera_zones(
         home_id: str,
@@ -737,7 +867,7 @@ def create_app(
                 cam.updated_at_ms = now_ms
         return {"home_id": home_id, "camera_id": camera_id, "zone_count": len(body.zones)}
 
-    @app.get("/v1/homes/{home_id}/state", dependencies=[Depends(require_admin_auth)])
+    @app.get("/v1/homes/{home_id}/state", dependencies=[Depends(require_home_read)])
     async def get_home_state(home_id: str) -> dict[str, Any]:
         await _ensure_schema()
         async with active_db.session() as session:
@@ -759,7 +889,7 @@ def create_app(
             "manual_away_until_ms": st.manual_away_until_ms,
         }
 
-    @app.post("/v1/homes/{home_id}/away", dependencies=[Depends(require_admin_auth)])
+    @app.post("/v1/homes/{home_id}/away", dependencies=[Depends(require_home_write)])
     async def set_home_manual_away(home_id: str, body: ManualAwayRequest) -> dict[str, Any]:
         await _ensure_schema()
         st = await rule_engine.set_manual_away(home_id=home_id, until_ms=body.until_ms)
@@ -772,7 +902,7 @@ def create_app(
     @app.post(
         "/v1/homes/{home_id}/schedules",
         status_code=status.HTTP_201_CREATED,
-        dependencies=[Depends(require_admin_auth)],
+        dependencies=[Depends(require_home_write)],
     )
     async def upsert_caregiver_schedule(
         home_id: str, body: CaregiverScheduleCreateRequest
@@ -809,6 +939,11 @@ def create_app(
                     )
                 )
             else:
+                if row.home_id != home_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Schedule not found in home",
+                    )
                 row.label = body.label
                 row.days_of_week_json = json.dumps(body.days_of_week)
                 row.start_local_hhmm = body.start_local_hhmm
@@ -820,7 +955,7 @@ def create_app(
                 row.updated_at_ms = now_ms
         return {"schedule_id": sid, "home_id": home_id, "label": body.label}
 
-    @app.get("/v1/homes/{home_id}/schedules", dependencies=[Depends(require_admin_auth)])
+    @app.get("/v1/homes/{home_id}/schedules", dependencies=[Depends(require_home_read)])
     async def list_caregiver_schedules(home_id: str) -> dict[str, Any]:
         await _ensure_schema()
         async with active_db.session() as session:
@@ -848,7 +983,7 @@ def create_app(
             ],
         }
 
-    @app.get("/v1/homes/{home_id}/visits", dependencies=[Depends(require_admin_auth)])
+    @app.get("/v1/homes/{home_id}/visits", dependencies=[Depends(require_home_read)])
     async def list_caregiver_visits(home_id: str) -> dict[str, Any]:
         await _ensure_schema()
         async with active_db.session() as session:
@@ -883,7 +1018,7 @@ def create_app(
             ],
         }
 
-    @app.get("/v1/homes/{home_id}/alerts", dependencies=[Depends(require_admin_auth)])
+    @app.get("/v1/homes/{home_id}/alerts", dependencies=[Depends(require_home_read)])
     async def list_home_activity_alerts(home_id: str) -> dict[str, Any]:
         await _ensure_schema()
         async with active_db.session() as session:
@@ -911,7 +1046,7 @@ def create_app(
             ],
         }
 
-    @app.get("/v1/homes/{home_id}/digests", dependencies=[Depends(require_admin_auth)])
+    @app.get("/v1/homes/{home_id}/digests", dependencies=[Depends(require_home_read)])
     async def list_home_digests(home_id: str) -> dict[str, Any]:
         await _ensure_schema()
         async with active_db.session() as session:
@@ -945,7 +1080,7 @@ def create_app(
     @app.post(
         "/v1/homes/{home_id}/contacts",
         status_code=status.HTTP_201_CREATED,
-        dependencies=[Depends(require_admin_auth)],
+        dependencies=[Depends(require_home_write)],
     )
     async def upsert_home_contact(home_id: str, body: ContactCreateRequest) -> dict[str, Any]:
         await _ensure_schema()
@@ -982,6 +1117,11 @@ def create_app(
                     )
                 )
             else:
+                if existing.home_id != home_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Contact not found in home",
+                    )
                 existing.display_name = body.display_name
                 existing.phone_e164 = body.phone_e164
                 existing.email = body.email
@@ -994,7 +1134,7 @@ def create_app(
                 existing.updated_at_ms = now_ms
         return {"contact_id": cid, "home_id": home_id, "priority_order": body.priority_order}
 
-    @app.get("/v1/homes/{home_id}/contacts", dependencies=[Depends(require_admin_auth)])
+    @app.get("/v1/homes/{home_id}/contacts", dependencies=[Depends(require_home_read)])
     async def list_home_contacts(home_id: str) -> dict[str, Any]:
         await _ensure_schema()
         async with active_db.session() as session:
@@ -1024,7 +1164,7 @@ def create_app(
             ],
         }
 
-    @app.get("/v1/homes/{home_id}/incidents", dependencies=[Depends(require_admin_auth)])
+    @app.get("/v1/homes/{home_id}/incidents", dependencies=[Depends(require_home_read)])
     async def list_home_incidents(home_id: str) -> dict[str, Any]:
         await _ensure_schema()
         async with active_db.session() as session:
@@ -1312,6 +1452,296 @@ def create_app(
             )
         twiml = render_dtmf_response_twiml(digits=digits, resident_name=inc.resident_display_name)
         return Response(content=twiml, media_type="application/xml")
+
+    # --- Phase 4: Multi-Tenant Scoped Tokens, Entitlements, Cost Telemetry, Consent & Certify ---
+
+    @app.post(
+        "/v1/homes/{home_id}/tokens",
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_home_write)],
+    )
+    async def create_home_token(home_id: str, body: TenantTokenCreateRequest) -> dict[str, Any]:
+        """Mint a scoped family_admin or family_viewer token restricted strictly to `home_id`."""
+        await _ensure_schema()
+        if body.role not in ("family_admin", "family_viewer"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Home tokens must have role 'family_admin' or 'family_viewer'",
+            )
+        issued = await tenant_tokens.issue_token(
+            home_id=home_id,
+            role=body.role,
+            label=body.label,
+            ttl_days=body.ttl_days,
+        )
+        return {
+            "token_id": issued.token_id,
+            "token": issued.raw_token,
+            "token_prefix": issued.token_prefix,
+            "home_id": issued.home_id,
+            "org_id": issued.org_id,
+            "role": issued.role,
+            "label": issued.label,
+            "expires_at_ms": issued.expires_at_ms,
+        }
+
+    @app.get("/v1/homes/{home_id}/tokens", dependencies=[Depends(require_home_read)])
+    async def list_home_tokens(home_id: str) -> dict[str, Any]:
+        await _ensure_schema()
+        rows = await tenant_tokens.list_home_tokens(home_id)
+        return {
+            "home_id": home_id,
+            "tokens": [
+                {
+                    "token_id": r.token_id,
+                    "token_prefix": r.token_prefix,
+                    "role": r.role,
+                    "label": r.label,
+                    "expires_at_ms": r.expires_at_ms,
+                    "revoked_at_ms": r.revoked_at_ms,
+                    "last_used_at_ms": r.last_used_at_ms,
+                    "created_at_ms": r.created_at_ms,
+                }
+                for r in rows
+            ],
+        }
+
+    @app.delete(
+        "/v1/homes/{home_id}/tokens/{token_id}",
+        dependencies=[Depends(require_home_write)],
+    )
+    async def revoke_home_token(home_id: str, token_id: str) -> dict[str, Any]:
+        await _ensure_schema()
+        revoked = await tenant_tokens.revoke_token(token_id, home_id=home_id)
+        if not revoked:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Token not found")
+        return {"status": "revoked", "token_id": token_id, "home_id": home_id}
+
+    @app.post(
+        "/v1/admin/org-tokens",
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_admin_auth)],
+    )
+    async def create_org_token(body: OrgTokenCreateRequest) -> dict[str, Any]:
+        """Mint an org_admin token restricted to homes belonging to `org_id`."""
+        await _ensure_schema()
+        issued = await tenant_tokens.issue_token(
+            home_id=None,
+            org_id=body.org_id,
+            role="org_admin",
+            label=body.label,
+            ttl_days=body.ttl_days,
+        )
+        return {
+            "token_id": issued.token_id,
+            "token": issued.raw_token,
+            "token_prefix": issued.token_prefix,
+            "org_id": issued.org_id,
+            "role": issued.role,
+            "label": issued.label,
+            "expires_at_ms": issued.expires_at_ms,
+        }
+
+    @app.get(
+        "/v1/homes/{home_id}/incidents/{incident_id}/audit-log",
+        dependencies=[Depends(require_home_read)],
+    )
+    async def get_incident_media_audit_log(home_id: str, incident_id: str) -> dict[str, Any]:
+        """Return privacy audit log strictly scoped to `home_id`."""
+        await _ensure_schema()
+        async with active_db.session() as session:
+            inc = await session.get(IncidentRow, incident_id)
+            if inc is None or inc.home_id != home_id:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found in home"
+                )
+            rows = list(
+                (
+                    await session.execute(
+                        select(MediaAuditLogRow)
+                        .where(MediaAuditLogRow.incident_id == incident_id)
+                        .order_by(MediaAuditLogRow.viewed_at_ms.asc())
+                    )
+                ).scalars()
+            )
+        return {
+            "home_id": home_id,
+            "incident_id": incident_id,
+            "entries": [
+                {
+                    "audit_id": r.audit_id,
+                    "actor": r.actor,
+                    "action": r.action,
+                    "channel": r.channel,
+                    "viewed_at_ms": r.viewed_at_ms,
+                }
+                for r in rows
+            ],
+        }
+
+    @app.get("/v1/homes/{home_id}/entitlement", dependencies=[Depends(require_home_read)])
+    async def get_home_entitlement(home_id: str) -> dict[str, Any]:
+        await _ensure_schema()
+        decision = await billing_service.check_home_entitlement(home_id)
+        return {
+            "home_id": decision.home_id,
+            "allowed": decision.allowed,
+            "billing_provider": decision.billing_provider,
+            "plan_tier": decision.plan_tier,
+            "entitlement_status": decision.entitlement_status,
+            "max_cameras": decision.max_cameras,
+            "monthly_price_cents": decision.monthly_price_cents,
+            "reason": decision.reason,
+        }
+
+    @app.put("/v1/homes/{home_id}/entitlement", dependencies=[Depends(require_admin_auth)])
+    async def put_home_entitlement(home_id: str, body: EntitlementUpdateRequest) -> dict[str, Any]:
+        await _ensure_schema()
+        await billing_service.upsert_entitlement(
+            home_id=home_id,
+            org_id=body.org_id,
+            billing_provider=body.billing_provider,
+            plan_tier=body.plan_tier,
+            entitlement_status=body.entitlement_status,
+            external_subscription_id=body.external_subscription_id,
+            max_cameras=body.max_cameras,
+            monthly_price_cents=body.monthly_price_cents,
+            trial_ends_at_ms=body.trial_ends_at_ms,
+            current_period_end_ms=body.current_period_end_ms,
+        )
+        decision = await billing_service.check_home_entitlement(home_id)
+        return {
+            "home_id": decision.home_id,
+            "allowed": decision.allowed,
+            "billing_provider": decision.billing_provider,
+            "plan_tier": decision.plan_tier,
+            "entitlement_status": decision.entitlement_status,
+            "max_cameras": decision.max_cameras,
+            "monthly_price_cents": decision.monthly_price_cents,
+            "reason": decision.reason,
+        }
+
+    @app.post(
+        "/v1/homes/{home_id}/consent",
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_home_write)],
+    )
+    async def record_home_consent(home_id: str, body: ConsentRecordRequest) -> dict[str, Any]:
+        await _ensure_schema()
+        now_ms = active_clock.now_ms()
+        cid = str(uuid4())
+        async with active_db.session() as session, session.begin():
+            if await session.get(HomeRow, home_id) is None:
+                session.add(
+                    HomeRow(
+                        home_id=home_id,
+                        display_name=home_id,
+                        created_at_ms=now_ms,
+                        updated_at_ms=now_ms,
+                    )
+                )
+            session.add(
+                ConsentRecordRow(
+                    consent_id=cid,
+                    home_id=home_id,
+                    consent_type=body.consent_type,
+                    policy_version=body.policy_version,
+                    accepted_by=body.accepted_by,
+                    accepted_at_ms=now_ms,
+                    notes=body.notes,
+                )
+            )
+        return {
+            "consent_id": cid,
+            "home_id": home_id,
+            "consent_type": body.consent_type,
+            "policy_version": body.policy_version,
+            "accepted_at_ms": now_ms,
+        }
+
+    @app.get("/v1/homes/{home_id}/consents", dependencies=[Depends(require_home_read)])
+    async def list_home_consents(home_id: str) -> dict[str, Any]:
+        await _ensure_schema()
+        async with active_db.session() as session:
+            rows = list(
+                (
+                    await session.execute(
+                        select(ConsentRecordRow)
+                        .where(ConsentRecordRow.home_id == home_id)
+                        .order_by(ConsentRecordRow.accepted_at_ms.desc())
+                    )
+                ).scalars()
+            )
+        return {
+            "home_id": home_id,
+            "consents": [
+                {
+                    "consent_id": r.consent_id,
+                    "consent_type": r.consent_type,
+                    "policy_version": r.policy_version,
+                    "accepted_by": r.accepted_by,
+                    "accepted_at_ms": r.accepted_at_ms,
+                    "revoked_at_ms": r.revoked_at_ms,
+                    "notes": r.notes,
+                }
+                for r in rows
+            ],
+        }
+
+    @app.post(
+        "/v1/internal/usage",
+        status_code=status.HTTP_202_ACCEPTED,
+        dependencies=[Depends(require_internal_auth)],
+    )
+    async def record_internal_usage(body: UsageRecordRequest) -> dict[str, Any]:
+        await _ensure_schema()
+        report = await cost_telemetry.record_usage(
+            home_id=body.home_id,
+            org_id=body.org_id,
+            inference_frames=body.inference_frames,
+            inference_cpu_ms=body.inference_cpu_ms,
+            rtsps_egress_mb=body.rtsps_egress_mb,
+            snapshot_fetches=body.snapshot_fetches,
+            sms_segments=body.sms_segments,
+            voice_minutes=body.voice_minutes,
+            vlm_calls=body.vlm_calls,
+            billing_month=body.billing_month,
+        )
+        return report.to_dict()
+
+    @app.get("/v1/homes/{home_id}/cost-telemetry", dependencies=[Depends(require_home_read)])
+    async def get_home_cost_telemetry(
+        home_id: str,
+        billing_month: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        await _ensure_schema()
+        report = await cost_telemetry.get_home_cost_report(home_id, billing_month=billing_month)
+        return report.to_dict()
+
+    @app.get("/v1/admin/cost-summary", dependencies=[Depends(require_admin_auth)])
+    async def get_admin_cost_summary(
+        billing_month: str | None = Query(default=None),
+        org_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        await _ensure_schema()
+        return await cost_telemetry.get_fleet_cost_summary(
+            billing_month=billing_month,
+            org_id=org_id,
+        )
+
+    @app.get("/v1/admin/certify-preflight", dependencies=[Depends(require_admin_auth)])
+    async def get_certify_preflight() -> dict[str, Any]:
+        """Automated Ring Appstore Certify & Safety launch readiness checklist."""
+        report = evaluate_certify_preflight(
+            is_postgres=active_db.is_postgres,
+            has_internal_api_key=bool(active_internal_key),
+            has_admin_api_key=bool(active_admin_key),
+            has_webhook_hmac_secret=bool(hmac_secret),
+            debug_ui_enabled=active_debug_ui_enabled,
+            auth_config=active_auth_config,
+            has_deadman_url=bool(active_watchdog.external_ping_url),
+        )
+        return report.to_dict()
 
     # --- Live Staging Debug Pose Overlay UI (explicit opt-in via HEARTHGUARD_ENABLE_DEBUG_UI) ---
 

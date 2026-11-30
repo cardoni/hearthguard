@@ -5,6 +5,8 @@ import {
   type CameraSummary,
   type CaregiverVisitSummary,
   type DailyDigestSummary,
+  type HomeCostTelemetry,
+  type HomeEntitlementSummary,
   type HomeStateSummary,
   fetchHomeDashboard,
   setHomeAwayOverride,
@@ -12,27 +14,31 @@ import {
 
 export function FamilyDashboardClient() {
   const [homeId, setHomeId] = useState("home_demo");
-  const [adminKey, setAdminKey] = useState("");
+  const [accessToken, setAccessToken] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [state, setState] = useState<HomeStateSummary | null>(null);
   const [cameras, setCameras] = useState<CameraSummary[]>([]);
   const [visits, setVisits] = useState<CaregiverVisitSummary[]>([]);
   const [digests, setDigests] = useState<DailyDigestSummary[]>([]);
+  const [entitlement, setEntitlement] = useState<HomeEntitlementSummary | null>(null);
+  const [costTelemetry, setCostTelemetry] = useState<HomeCostTelemetry | null>(null);
 
   async function loadDashboard() {
-    if (!adminKey.trim()) {
-      setError("Enter your Admin API Key to load the home dashboard.");
+    if (!accessToken.trim()) {
+      setError("Enter your Home Access Token or Admin Key to load the dashboard.");
       return;
     }
     setLoading(true);
     setError(null);
     try {
-      const data = await fetchHomeDashboard(homeId.trim(), adminKey.trim());
+      const data = await fetchHomeDashboard(homeId.trim(), accessToken.trim());
       setState(data.state);
       setCameras(data.cameras);
       setVisits(data.visits);
       setDigests(data.digests);
+      setEntitlement(data.entitlement);
+      setCostTelemetry(data.costTelemetry);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Failed to load dashboard.");
     } finally {
@@ -41,11 +47,11 @@ export function FamilyDashboardClient() {
   }
 
   async function toggleAway(hours: number | null) {
-    if (!adminKey.trim()) return;
+    if (!accessToken.trim()) return;
     setError(null);
     try {
       const untilMs = hours !== null ? Date.now() + hours * 3_600_000 : null;
-      const updated = await setHomeAwayOverride(homeId.trim(), untilMs, adminKey.trim());
+      const updated = await setHomeAwayOverride(homeId.trim(), untilMs, accessToken.trim());
       setState(updated);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Unable to update Away mode.");
@@ -65,19 +71,19 @@ export function FamilyDashboardClient() {
             <span className="muted">Home ID</span>
             <input
               type="text"
+              className="field-input"
               value={homeId}
               onChange={(e) => setHomeId(e.target.value)}
-              style={{ width: "100%", padding: "0.6rem", borderRadius: 8, marginTop: 4 }}
             />
           </label>
           <label>
-            <span className="muted">Admin API Key</span>
+            <span className="muted">Access Token (Home Token or Admin Key)</span>
             <input
               type="password"
-              value={adminKey}
-              onChange={(e) => setAdminKey(e.target.value)}
-              placeholder="Bearer admin key"
-              style={{ width: "100%", padding: "0.6rem", borderRadius: 8, marginTop: 4 }}
+              className="field-input"
+              value={accessToken}
+              onChange={(e) => setAccessToken(e.target.value)}
+              placeholder="hg_home_... or Admin Key"
             />
           </label>
         </div>
@@ -106,6 +112,49 @@ export function FamilyDashboardClient() {
             <button type="button" className="btn btn-ok" onClick={() => toggleAway(null)}>
               Resume Home Monitoring
             </button>
+          </div>
+        </div>
+      )}
+
+      {entitlement && (
+        <div className="card">
+          <h2 style={{ marginTop: 0 }}>Plan &amp; Monitoring Entitlement</h2>
+          <div className={entitlement.allowed ? "banner banner-ok" : "banner banner-warn"}>
+            <strong>{entitlement.entitlement_status}</strong> ({entitlement.plan_tier} via{" "}
+            {entitlement.billing_provider}) &mdash; Up to {entitlement.max_cameras} cameras
+          </div>
+        </div>
+      )}
+
+      {costTelemetry && (
+        <div className="card">
+          <h2 style={{ marginTop: 0 }}>
+            Monthly Compute &amp; Messaging Telemetry ({costTelemetry.billing_month})
+          </h2>
+          <div className={costTelemetry.within_budget ? "banner banner-ok" : "banner banner-warn"}>
+            Estimated COGS: <strong>${costTelemetry.total_estimated_usd.toFixed(4)}</strong> / $
+            {costTelemetry.target_monthly_cogs_usd.toFixed(2)} target (
+            {costTelemetry.budget_utilization_pct.toFixed(1)}%)
+          </div>
+          <div className="metric-grid">
+            <div className="metric-box">
+              <div className="muted">Inference Frames</div>
+              <div className="metric-value">{costTelemetry.inference_frames.toLocaleString()}</div>
+            </div>
+            <div className="metric-box">
+              <div className="muted">RTSPS Egress</div>
+              <div className="metric-value">{costTelemetry.rtsps_egress_mb.toFixed(1)} MB</div>
+            </div>
+            <div className="metric-box">
+              <div className="muted">SMS / Voice</div>
+              <div className="metric-value">
+                {costTelemetry.sms_segments} / {costTelemetry.voice_minutes.toFixed(1)}m
+              </div>
+            </div>
+            <div className="metric-box">
+              <div className="muted">VLM Calls</div>
+              <div className="metric-value">{costTelemetry.vlm_calls}</div>
+            </div>
           </div>
         </div>
       )}

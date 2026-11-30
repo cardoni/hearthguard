@@ -121,6 +121,7 @@ class VisionQueueWorker:
         last_overlay_jpeg: bytes | None = None
         last_person_count = 0
         last_infer_ms = 0.0
+        total_infer_ms = 0.0
 
         for vf in frames:
             res = self._pipeline.process_frame(
@@ -129,6 +130,7 @@ class VisionQueueWorker:
             emitted.extend(res.events)
             last_person_count = len(res.tracks)
             last_infer_ms = res.inference.inference_ms
+            total_infer_ms += res.inference.inference_ms
             if self._enable_debug_overlay:
                 overlay_bgr = render_pose_overlay_bgr(
                     vf.image_bgr,
@@ -148,6 +150,21 @@ class VisionQueueWorker:
                     headers=auth_headers,
                 )
                 resp.raise_for_status()
+
+            if len(frames) > 0:
+                usage_resp = await self._http.post(
+                    f"{self._backend_url}/v1/internal/usage",
+                    json={
+                        "home_id": job.home_id,
+                        "org_id": self._pipeline.home_config.org_id,
+                        "inference_frames": len(frames),
+                        "inference_cpu_ms": round(total_infer_ms),
+                        "snapshot_fetches": len(frames) if job.job_type == "snapshot_watch" else 0,
+                    },
+                    headers=auth_headers,
+                )
+                if usage_resp.status_code not in (200, 202, 404):
+                    usage_resp.raise_for_status()
 
             if self._enable_debug_overlay and last_overlay_jpeg is not None:
                 resp = await self._http.post(

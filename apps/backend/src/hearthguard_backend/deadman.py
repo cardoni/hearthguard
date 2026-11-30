@@ -50,6 +50,10 @@ class DeadManWatchdog:
         self._clock: Clock = clock or SystemClock()
         self._stale_ms = round(stale_threshold_sec * 1000)
 
+    @property
+    def external_ping_url(self) -> str | None:
+        return self._external_url
+
     async def aclose(self) -> None:
         if self._owns_client:
             await self._client.aclose()

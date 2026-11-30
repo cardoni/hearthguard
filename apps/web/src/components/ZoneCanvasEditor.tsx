@@ -35,10 +35,12 @@ export function ZoneCanvasEditor() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [homeId, setHomeId] = useState("home_demo");
   const [cameraId, setCameraId] = useState("cam_living");
-  const [adminKey, setAdminKey] = useState("");
+  const [accessToken, setAccessToken] = useState("");
   const [selectedType, setSelectedType] = useState<ZoneType>("bed");
   const [zoneName, setZoneName] = useState("Main Bed");
   const [draftPoints, setDraftPoints] = useState<Point2D[]>([]);
+  const [kbdX, setKbdX] = useState("0.25");
+  const [kbdY, setKbdY] = useState("0.60");
   const [zones, setZones] = useState<ZonePolygon[]>([]);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -53,7 +55,6 @@ export function ZoneCanvasEditor() {
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
 
-    // Subtle dark room grid canvas (ready to overlay real camera snapshot)
     ctx.fillStyle = "#0f172a";
     ctx.fillRect(0, 0, w, h);
     ctx.strokeStyle = "#1e293b";
@@ -71,7 +72,6 @@ export function ZoneCanvasEditor() {
       ctx.stroke();
     }
 
-    // Draw saved polygons
     for (const z of zones) {
       const first = z.points[0];
       if (!first) continue;
@@ -94,7 +94,6 @@ export function ZoneCanvasEditor() {
       ctx.fillText(`${z.name} (${z.zone_type})`, first.x * w + 6, Math.max(16, first.y * h + 16));
     }
 
-    // Draw in-progress draft polygon
     if (draftPoints.length > 0) {
       const meta = ZONE_META[selectedType];
       const first = draftPoints[0];
@@ -127,9 +126,31 @@ export function ZoneCanvasEditor() {
     setDraftPoints((prev) => [...prev, { x: Number(x.toFixed(4)), y: Number(y.toFixed(4)) }]);
   }
 
+  function addKeyboardPoint() {
+    const x = Number.parseFloat(kbdX);
+    const y = Number.parseFloat(kbdY);
+    if (Number.isNaN(x) || Number.isNaN(y) || x < 0 || x > 1 || y < 0 || y > 1) {
+      setStatusMsg("Enter normalized X and Y coordinates between 0.0 and 1.0.");
+      return;
+    }
+    setDraftPoints((prev) => [...prev, { x: Number(x.toFixed(4)), y: Number(y.toFixed(4)) }]);
+    setStatusMsg(`Added vertex (${x.toFixed(2)}, ${y.toFixed(2)}) via keyboard.`);
+  }
+
+  function insertPresetRectangle() {
+    const preset: Point2D[] = [
+      { x: 0.25, y: 0.45 },
+      { x: 0.75, y: 0.45 },
+      { x: 0.75, y: 0.85 },
+      { x: 0.25, y: 0.85 },
+    ];
+    setDraftPoints(preset);
+    setStatusMsg("Inserted 4-point center rectangle preset. Select Complete Polygon to add it.");
+  }
+
   function finishPolygon() {
     if (draftPoints.length < 3) {
-      setStatusMsg("Click at least 3 corner points on the canvas to form a polygon.");
+      setStatusMsg("Add at least 3 corner points via click or keyboard to form a polygon.");
       return;
     }
     const newZone: ZonePolygon = {
@@ -144,14 +165,14 @@ export function ZoneCanvasEditor() {
   }
 
   async function handleSaveAll() {
-    if (!adminKey.trim()) {
-      setStatusMsg("Enter your Admin API Key to save zones to the backend.");
+    if (!accessToken.trim()) {
+      setStatusMsg("Enter your Home Access Token or Admin API Key to save zones.");
       return;
     }
     setSaving(true);
     setStatusMsg(null);
     try {
-      const res = await saveCameraZones(homeId.trim(), cameraId.trim(), zones, adminKey.trim());
+      const res = await saveCameraZones(homeId.trim(), cameraId.trim(), zones, accessToken.trim());
       setStatusMsg(`Saved ${res.zone_count} zone(s) for ${cameraId}.`);
     } catch (err: unknown) {
       setStatusMsg(err instanceof Error ? err.message : "Unable to save zones.");
@@ -176,18 +197,18 @@ export function ZoneCanvasEditor() {
             <span className="muted">Home ID</span>
             <input
               type="text"
+              className="field-input"
               value={homeId}
               onChange={(e) => setHomeId(e.target.value)}
-              style={{ width: "100%", padding: "0.6rem", borderRadius: 8, marginTop: 4 }}
             />
           </label>
           <label>
             <span className="muted">Camera ID</span>
             <input
               type="text"
+              className="field-input"
               value={cameraId}
               onChange={(e) => setCameraId(e.target.value)}
-              style={{ width: "100%", padding: "0.6rem", borderRadius: 8, marginTop: 4 }}
             />
           </label>
         </div>
@@ -196,13 +217,13 @@ export function ZoneCanvasEditor() {
           <label>
             <span className="muted">Zone Type</span>
             <select
+              className="field-input"
               value={selectedType}
               onChange={(e) => {
                 const next = e.target.value as ZoneType;
                 setSelectedType(next);
                 setZoneName(ZONE_META[next].label);
               }}
-              style={{ width: "100%", padding: "0.6rem", borderRadius: 8, marginTop: 4 }}
             >
               {(Object.keys(ZONE_META) as ZoneType[]).map((zt) => (
                 <option key={zt} value={zt}>
@@ -215,9 +236,9 @@ export function ZoneCanvasEditor() {
             <span className="muted">Zone Label</span>
             <input
               type="text"
+              className="field-input"
               value={zoneName}
               onChange={(e) => setZoneName(e.target.value)}
-              style={{ width: "100%", padding: "0.6rem", borderRadius: 8, marginTop: 4 }}
             />
           </label>
         </div>
@@ -231,7 +252,7 @@ export function ZoneCanvasEditor() {
           width={640}
           height={360}
           onClick={handleCanvasClick}
-          aria-label="Interactive camera zone drawing canvas. Click to place polygon vertices."
+          aria-label="Interactive camera zone drawing canvas. Click to place polygon vertices, or use the keyboard coordinate controls below."
           style={{
             width: "100%",
             height: "auto",
@@ -241,6 +262,51 @@ export function ZoneCanvasEditor() {
             display: "block",
           }}
         />
+
+        <fieldset
+          style={{
+            border: "1px solid #334155",
+            borderRadius: 10,
+            padding: "0.75rem",
+            marginTop: "0.75rem",
+          }}
+        >
+          <legend className="muted">Keyboard-Accessible Point Controls (WCAG 2.2 AA)</legend>
+          <div className="actions-grid two-col" style={{ marginTop: "0.25rem" }}>
+            <label>
+              <span className="muted">Normalized X (0.0 – 1.0)</span>
+              <input
+                type="number"
+                step="0.05"
+                min="0"
+                max="1"
+                className="field-input"
+                value={kbdX}
+                onChange={(e) => setKbdX(e.target.value)}
+              />
+            </label>
+            <label>
+              <span className="muted">Normalized Y (0.0 – 1.0)</span>
+              <input
+                type="number"
+                step="0.05"
+                min="0"
+                max="1"
+                className="field-input"
+                value={kbdY}
+                onChange={(e) => setKbdY(e.target.value)}
+              />
+            </label>
+          </div>
+          <div className="actions-grid two-col">
+            <button type="button" className="btn btn-secondary" onClick={addKeyboardPoint}>
+              Add Keyboard Point
+            </button>
+            <button type="button" className="btn btn-secondary" onClick={insertPresetRectangle}>
+              Insert Center Box Preset
+            </button>
+          </div>
+        </fieldset>
 
         <div className="actions-grid two-col" style={{ marginTop: "0.75rem" }}>
           <button type="button" className="btn btn-primary" onClick={finishPolygon}>
@@ -260,7 +326,7 @@ export function ZoneCanvasEditor() {
       <div className="card">
         <h2 style={{ marginTop: 0 }}>Configured Zones ({zones.length})</h2>
         {zones.length === 0 ? (
-          <p className="muted">No zones added yet. Click 3+ corners above to add one.</p>
+          <p className="muted">No zones added yet. Add 3+ points above to create one.</p>
         ) : (
           <ul style={{ listStyle: "none", padding: 0, margin: 0 }}>
             {zones.map((z) => (
@@ -270,6 +336,7 @@ export function ZoneCanvasEditor() {
                   display: "flex",
                   justifyContent: "space-between",
                   alignItems: "center",
+                  gap: "0.75rem",
                   padding: "0.5rem 0",
                   borderBottom: "1px solid #334155",
                 }}
@@ -280,7 +347,7 @@ export function ZoneCanvasEditor() {
                 <button
                   type="button"
                   className="btn btn-danger"
-                  style={{ minHeight: 40, padding: "0.35rem 0.75rem" }}
+                  style={{ minHeight: 44, padding: "0.45rem 0.9rem" }}
                   onClick={() => setZones((prev) => prev.filter((item) => item.zone_id !== z.zone_id))}
                 >
                   Remove
@@ -291,13 +358,13 @@ export function ZoneCanvasEditor() {
         )}
 
         <label style={{ display: "block", marginTop: "1rem" }}>
-          <span className="muted">Admin API Key (kept in memory only)</span>
+          <span className="muted">Home Access Token or Admin Key (kept in memory only)</span>
           <input
             type="password"
-            value={adminKey}
-            onChange={(e) => setAdminKey(e.target.value)}
-            placeholder="Bearer admin key"
-            style={{ width: "100%", padding: "0.6rem", borderRadius: 8, marginTop: 4 }}
+            className="field-input"
+            value={accessToken}
+            onChange={(e) => setAccessToken(e.target.value)}
+            placeholder="Bearer hg_home_... or Admin Key"
           />
         </label>
 
