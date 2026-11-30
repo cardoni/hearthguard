@@ -150,6 +150,150 @@ class TelemetryEventRow(Base):
     created_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
 
+class ContactRow(Base):
+    """Ordered escalation contact per home (fall/down incidents bypass quiet hours)."""
+
+    __tablename__ = "contacts"
+    __table_args__ = (Index("ix_contacts_home_order", "home_id", "priority_order"),)
+
+    contact_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    home_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("homes.home_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    org_id: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="family_default", index=True
+    )
+    display_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    phone_e164: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    email: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    push_subscription_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    priority_order: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    channels_json: Mapped[str] = mapped_column(
+        Text, nullable=False, default='["push", "sms", "voice"]'
+    )
+    quiet_hours_start_local: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    quiet_hours_end_local: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class IncidentRow(Base):
+    """Cluster-idempotent safety incident with face-blurred frames and escalation state."""
+
+    __tablename__ = "incidents"
+    __table_args__ = (
+        Index("ix_incidents_home_status", "home_id", "status"),
+        Index("ix_incidents_next_esc", "status", "next_escalation_at_ms"),
+    )
+
+    incident_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    org_id: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="family_default", index=True
+    )
+    home_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("homes.home_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    camera_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    room_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    cluster_key: Mapped[str] = mapped_column(String(192), nullable=False, index=True)
+    down_tier: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="OPEN")
+    resident_display_name: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="Resident"
+    )
+    resident_phone_e164: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    stood_back_up_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    ack_action: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    acked_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    acked_channel: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    acked_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    blurred_frames_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    details_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    escalation_step_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_escalation_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    retention_expires_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    created_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class EscalationAttemptRow(Base):
+    """Per-channel notification dispatch and Twilio delivery-receipt tracking."""
+
+    __tablename__ = "escalation_attempts"
+    __table_args__ = (
+        Index("ix_escalation_incident", "incident_id", "sent_at_ms"),
+        Index("ix_escalation_provider_sid", "provider_message_sid"),
+    )
+
+    attempt_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    incident_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("incidents.incident_id", ondelete="CASCADE"), nullable=False
+    )
+    contact_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("contacts.contact_id", ondelete="CASCADE"), nullable=False
+    )
+    cycle_number: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    channel: Mapped[str] = mapped_column(String(24), nullable=False)
+    provider_message_sid: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    delivery_status: Mapped[str] = mapped_column(String(32), nullable=False, default="SENT")
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    sent_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class MediaAuditLogRow(Base):
+    """Privacy audit log tracking every view/action on incident frames (§7)."""
+
+    __tablename__ = "media_audit_logs"
+    __table_args__ = (Index("ix_media_audit_incident", "incident_id", "viewed_at_ms"),)
+
+    audit_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    incident_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("incidents.incident_id", ondelete="CASCADE"), nullable=False
+    )
+    home_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    actor: Mapped[str] = mapped_column(String(128), nullable=False)
+    action: Mapped[str] = mapped_column(String(48), nullable=False)
+    channel: Mapped[str] = mapped_column(String(32), nullable=False)
+    viewed_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class FalseAlarmSampleRow(Base):
+    """Labeled negative samples written directly from `False alarm` acks (§6 & §8)."""
+
+    __tablename__ = "false_alarm_samples"
+
+    sample_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    incident_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("incidents.incident_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    home_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    camera_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    room_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    down_tier: Mapped[str] = mapped_column(String(32), nullable=False)
+    label: Mapped[str] = mapped_column(String(32), nullable=False, default="false_alarm")
+    blurred_frame_b64: Mapped[str | None] = mapped_column(Text, nullable=True)
+    details_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    exported_to_eval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class DeadManHeartbeatRow(Base):
+    """Pipeline liveness & external dead-man watchdog ping status."""
+
+    __tablename__ = "deadman_heartbeats"
+
+    service_name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    last_heartbeat_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    external_ping_ok: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    last_external_ping_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    details_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+
+
 def row_to_dict(row: Base) -> dict[str, Any]:
     """Utility serializer for structured logging and diagnostics (never log raw tokens)."""
     return {c.name: getattr(row, c.name) for c in row.__table__.columns}

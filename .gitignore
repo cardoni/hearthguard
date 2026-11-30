@@ -26,6 +26,11 @@ eval/datasets/public/
 eval/reports/*.json
 eval/reports/*.md
 
+# Web PWA (Next.js)
+apps/web/node_modules/
+apps/web/.next/
+apps/web/out/
+
 # OS / IDE
 .DS_Store
 .vscode/

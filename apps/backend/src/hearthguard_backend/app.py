@@ -1,13 +1,15 @@
-"""FastAPI control-plane, HMAC webhook ingest, OAuth account linking, device sync, and debug UI.
+"""FastAPI control-plane, HMAC webhooks, OAuth, incident escalation, POST-only ack, and Twilio webhooks.
 
-Implements Phase 1 production architecture (ADR-001, ADR-004, ADR-005):
-- Dedicated fast webhook ingest: constant-time raw-body HMAC-SHA256 verification (401 on invalid),
-  atomic Postgres `ON CONFLICT (request_id) DO NOTHING` dedupe, durable `SKIP LOCKED` job enqueue
-  + `pg_notify`, returning HTTP 200 in <50ms.
-- Dual-mode Ring OAuth account linking (Partner-initiated PKCE S256 + Ring-initiated seam).
-- Device discovery sync with battery-camera and missing-permission onboarding warnings.
-- Universal ADR-005 `POST /v1/telemetry` persistence.
-- Live pose-overlay debug UI (`/debug/live`, `/debug/cameras`, `/debug/snapshot/{camera_id}`).
+Implements Phases 1 & 2 (ADR-001, ADR-004, ADR-005):
+- Fail-closed constant-time auth via FastAPI `Depends` (rejects unauthenticated requests before
+  Pydantic body parsing).
+- Dedicated fast Ring HMAC webhook ingest + atomic Postgres dedupe + durable `SKIP LOCKED` queue.
+- Dual-mode Ring OAuth PKCE S256 account linking + device discovery onboarding warnings.
+- ADR-005 `POST /v1/telemetry` persistence + automatic idempotent fall incident escalation.
+- POST-only signed ack links (`GET /ack/{token}` read-only + audit log; `POST /ack/{token}` mutates).
+- Twilio Programmable Voice TTS/DTMF & delivery-receipt webhooks (`X-Twilio-Signature` HMAC-SHA1).
+- Independent external dead-man watchdog heartbeat endpoints.
+- Opt-in live pose-overlay debug UI (`HEARTHGUARD_ENABLE_DEBUG_UI=false` default).
 """
 
 from __future__ import annotations
@@ -20,17 +22,37 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import parse_qs
+from uuid import uuid4
 
 import structlog
-from fastapi import FastAPI, Header, HTTPException, Query, Request, Response, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 
+from hearthguard_backend.ack_tokens import AckTokenError, AckTokenSigner
+from hearthguard_backend.deadman import DeadManWatchdog
 from hearthguard_backend.debug_overlay import DEBUG_LIVE_HTML, DebugCameraFrame, DebugFrameHub
+from hearthguard_backend.incidents import AckAction, IncidentEscalationService
+from hearthguard_backend.notifiers import (
+    NotificationDispatcher,
+    TwilioRestDispatcher,
+    render_dtmf_response_twiml,
+    render_escalation_twiml,
+    verify_twilio_signature,
+)
 from hearthguard_backend.token_refresher import RefreshStatus, RingTokenRefresher
 from hearthguard_core.clock import Clock, SystemClock
 from hearthguard_core.crypto import TokenCipher, generate_encryption_key_b64
-from hearthguard_core.db.models import CameraRow, HomeRow, TelemetryEventRow
+from hearthguard_core.db.models import (
+    CameraRow,
+    ContactRow,
+    HomeRow,
+    IncidentRow,
+    TelemetryEventRow,
+)
 from hearthguard_core.db.queue import DurableJobQueue
 from hearthguard_core.db.session import DatabaseManager
 from hearthguard_core.schemas import TelemetryEvent
@@ -45,6 +67,28 @@ from hearthguard_ring_client.auth import (
 from hearthguard_ring_client.ring_partner import RingPartnerClient
 
 logger = structlog.get_logger(__name__)
+
+
+class ContactCreateRequest(BaseModel):
+    contact_id: str | None = None
+    display_name: str = Field(min_length=1, max_length=128)
+    phone_e164: str | None = None
+    email: str | None = None
+    push_subscription_json: str | None = None
+    priority_order: int = Field(default=1, ge=1, le=20)
+    channels: list[str] = Field(default_factory=lambda: ["push", "sms", "voice"])
+    quiet_hours_start_local: str | None = None
+    quiet_hours_end_local: str | None = None
+    enabled: bool = True
+
+
+class AckSubmitRequest(BaseModel):
+    action: AckAction
+
+
+class DeadManBeatRequest(BaseModel):
+    service_name: str = Field(min_length=1, max_length=64)
+    details: dict[str, Any] = Field(default_factory=dict)
 
 
 @dataclass
@@ -94,7 +138,6 @@ def _verify_admin_authorization(authorization: str | None, expected_key: str) ->
 def _default_cipher() -> TokenCipher:
     if os.environ.get("HEARTHGUARD_TOKEN_ENCRYPTION_KEYS", "").strip():
         return TokenCipher.from_env()
-    # Ephemeral key for zero-config local/staging boot when Ring linking isn't enabled yet
     return TokenCipher.from_b64_keyring(
         {"ephemeral": generate_encryption_key_b64()}, primary_kid="ephemeral"
     )
@@ -117,16 +160,23 @@ def create_app(
     webhook_hmac_secret: str | None = None,
     internal_api_key: str | None = None,
     admin_api_key: str | None = None,
+    ack_signing_secret: str | None = None,
+    twilio_auth_token: str | None = None,
     enable_debug_ui: bool | None = None,
     oauth_state_ttl_sec: float = 600.0,
+    public_web_base_url: str | None = None,
+    public_api_base_url: str | None = None,
+    deadman_watchdog_url: str | None = None,
     db: DatabaseManager | None = None,
     cipher: TokenCipher | None = None,
     ring_client: RingPartnerClient | None = None,
     auth_config: RingAuthConfig | None = None,
+    notifier: NotificationDispatcher | None = None,
+    watchdog: DeadManWatchdog | None = None,
     clock: Clock | None = None,
     auto_create_schema: bool = True,
 ) -> FastAPI:
-    """Create the HearthGuard Phase 1 FastAPI application."""
+    """Create the HearthGuard FastAPI application (Phases 1 & 2)."""
     active_clock: Clock = clock or SystemClock()
     hmac_secret = (
         webhook_hmac_secret
@@ -143,10 +193,34 @@ def create_app(
         if admin_api_key is not None
         else os.environ.get("HEARTHGUARD_ADMIN_API_KEY", "")
     ).strip()
+    active_ack_secret = (
+        (
+            ack_signing_secret
+            if ack_signing_secret is not None
+            else os.environ.get("HEARTHGUARD_ACK_SIGNING_SECRET", "")
+        ).strip()
+        or active_internal_key
+        or "ephemeral_dev_ack_secret_change_in_prod"
+    )
+    active_twilio_token = (
+        twilio_auth_token
+        if twilio_auth_token is not None
+        else os.environ.get("TWILIO_AUTH_TOKEN", "")
+    ).strip()
     active_debug_ui_enabled = (
         enable_debug_ui
         if enable_debug_ui is not None
         else _parse_bool_env("HEARTHGUARD_ENABLE_DEBUG_UI", default=False)
+    )
+    web_base = (
+        public_web_base_url
+        if public_web_base_url is not None
+        else os.environ.get("HEARTHGUARD_PUBLIC_WEB_URL", "http://localhost:3000")
+    )
+    api_base = (
+        public_api_base_url
+        if public_api_base_url is not None
+        else os.environ.get("HEARTHGUARD_PUBLIC_API_URL", "http://localhost:8080")
     )
     oauth_state_ttl_ms = max(1, round(oauth_state_ttl_sec * 1000))
     database_url = os.environ.get("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
@@ -156,6 +230,33 @@ def create_app(
     owns_ring_client = ring_client is None
     active_ring_client = ring_client or RingPartnerClient()
     active_auth_config = auth_config or _default_auth_config()
+
+    owns_notifier = notifier is None
+    active_notifier: NotificationDispatcher = notifier or TwilioRestDispatcher(
+        account_sid=os.environ.get("TWILIO_ACCOUNT_SID", ""),
+        auth_token=active_twilio_token,
+        from_phone_e164=os.environ.get("TWILIO_FROM_NUMBER", ""),
+        push_webhook_url=os.environ.get("PUSH_WEBHOOK_URL") or None,
+    )
+    ack_signer = AckTokenSigner(active_ack_secret)
+    incident_service = IncidentEscalationService(
+        db=active_db,
+        dispatcher=active_notifier,
+        ack_signer=ack_signer,
+        public_web_base_url=web_base,
+        public_api_base_url=api_base,
+        clock=active_clock,
+    )
+    owns_watchdog = watchdog is None
+    active_watchdog = watchdog or DeadManWatchdog(
+        db=active_db,
+        external_ping_url=(
+            deadman_watchdog_url
+            if deadman_watchdog_url is not None
+            else os.environ.get("DEADMAN_WATCHDOG_URL")
+        ),
+        clock=active_clock,
+    )
 
     queue = DurableJobQueue(is_postgres=active_db.is_postgres)
     refresher = RingTokenRefresher(
@@ -170,7 +271,9 @@ def create_app(
     received_telemetry: list[TelemetryEvent] = []
     schema_ready = False
 
-    def _require_internal_auth(authorization: str | None) -> None:
+    def require_internal_auth(
+        authorization: str | None = Header(default=None, alias="Authorization"),
+    ) -> None:
         if not active_internal_key:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -183,8 +286,8 @@ def create_app(
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
-    def _require_admin_auth(
-        authorization: str | None, *, allow_basic_challenge: bool = False
+    def require_admin_auth(
+        authorization: str | None = Header(default=None, alias="Authorization"),
     ) -> None:
         if not active_admin_key:
             raise HTTPException(
@@ -192,19 +295,35 @@ def create_app(
                 detail="Admin API authentication not configured",
             )
         if not _verify_admin_authorization(authorization, active_admin_key):
-            challenge = 'Basic realm="HearthGuard Debug"' if allow_basic_challenge else "Bearer"
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Unauthorized",
-                headers={"WWW-Authenticate": challenge},
+                headers={"WWW-Authenticate": "Bearer"},
             )
 
-    def _require_debug_enabled() -> None:
+    def require_debug_admin_auth(
+        authorization: str | None = Header(default=None, alias="Authorization"),
+    ) -> None:
         if not active_debug_ui_enabled:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+        if not active_admin_key:
             raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Not found",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Admin API authentication not configured",
             )
+        if not _verify_admin_authorization(authorization, active_admin_key):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized",
+                headers={"WWW-Authenticate": 'Basic realm="HearthGuard Debug"'},
+            )
+
+    def require_debug_internal_auth(
+        authorization: str | None = Header(default=None, alias="Authorization"),
+    ) -> None:
+        if not active_debug_ui_enabled:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+        require_internal_auth(authorization)
 
     def _prune_expired_oauth_states(now_ms: int) -> None:
         expired = [
@@ -227,13 +346,34 @@ def create_app(
         yield
         if owns_ring_client:
             await active_ring_client.aclose()
+        if owns_notifier and isinstance(active_notifier, TwilioRestDispatcher):
+            await active_notifier.aclose()
+        if owns_watchdog:
+            await active_watchdog.aclose()
         if owns_db:
             await active_db.dispose()
 
-    app = FastAPI(title="HearthGuard API", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="HearthGuard API", version="0.3.0", lifespan=lifespan)
+
+    cors_origins = [
+        o.strip()
+        for o in os.environ.get("HEARTHGUARD_CORS_ORIGINS", web_base).split(",")
+        if o.strip()
+    ]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
+    )
+
     app.state.db = active_db
     app.state.queue = queue
     app.state.refresher = refresher
+    app.state.incidents = incident_service
+    app.state.ack_signer = ack_signer
+    app.state.watchdog = active_watchdog
     app.state.debug_hub = debug_hub
     app.state.received_telemetry = received_telemetry
     app.state.pending_oauth = pending_oauth
@@ -243,7 +383,7 @@ def create_app(
         return {"status": "ok", "service": "hearthguard-backend"}
 
     @app.get("/readyz")
-    async def readyz() -> dict[str, str]:
+    async def readyz() -> dict[str, Any]:
         await _ensure_schema()
         return {"status": "ready", "db": "postgres" if active_db.is_postgres else "sqlite"}
 
@@ -281,7 +421,6 @@ def create_app(
         camera_id = str(payload.get("source") or attrs.get("source") or "") or None
         now_ms = active_clock.now_ms()
 
-        # Determine durable job type for motion triggers
         job_type: str | None = None
         if event_type == "motion_detected" and sub_type == "human" and camera_id is not None:
             job_type = "motion_human"
@@ -336,14 +475,12 @@ def create_app(
         )
         return {"status": "accepted", "request_id": req_id or None, "job_id": job_id}
 
-    @app.get("/auth/ring/start")
+    @app.get("/auth/ring/start", dependencies=[Depends(require_admin_auth)])
     async def ring_oauth_start(
         home_id: str = Query(..., min_length=1),
         org_id: str = Query(default="family_default"),
-        authorization: str | None = Header(default=None, alias="Authorization"),
     ) -> dict[str, str]:
         """Start Partner-initiated Ring OAuth 2.0 PKCE S256 linking flow (ADR-004)."""
-        _require_admin_auth(authorization)
         now_ms = active_clock.now_ms()
         _prune_expired_oauth_states(now_ms)
         pkce = generate_pkce_pair()
@@ -385,7 +522,6 @@ def create_app(
         ring_account_id = token_resp.ring_account_id or f"ring_acct_{state[:12]}"
         now_ms = active_clock.now_ms()
 
-        # Ensure parent home row exists
         async with active_db.session() as session, session.begin():
             home = await session.get(HomeRow, pending.home_id)
             if home is None:
@@ -471,21 +607,16 @@ def create_app(
                 results.append(cam.model_dump(mode="json"))
         return results
 
-    @app.post("/v1/ring/accounts/{ring_account_id}/sync-devices")
-    async def sync_ring_devices(
-        ring_account_id: str,
-        authorization: str | None = Header(default=None, alias="Authorization"),
-    ) -> dict[str, Any]:
-        _require_admin_auth(authorization)
+    @app.post(
+        "/v1/ring/accounts/{ring_account_id}/sync-devices",
+        dependencies=[Depends(require_admin_auth)],
+    )
+    async def sync_ring_devices(ring_account_id: str) -> dict[str, Any]:
         cameras = await _sync_account_devices(ring_account_id)
         return {"ring_account_id": ring_account_id, "cameras": cameras}
 
-    @app.get("/v1/homes/{home_id}/cameras")
-    async def list_home_cameras(
-        home_id: str,
-        authorization: str | None = Header(default=None, alias="Authorization"),
-    ) -> dict[str, Any]:
-        _require_admin_auth(authorization)
+    @app.get("/v1/homes/{home_id}/cameras", dependencies=[Depends(require_admin_auth)])
+    async def list_home_cameras(home_id: str) -> dict[str, Any]:
         await _ensure_schema()
         async with active_db.session() as session:
             rows = (
@@ -511,13 +642,132 @@ def create_app(
             ],
         }
 
-    @app.post("/v1/telemetry", status_code=status.HTTP_202_ACCEPTED)
-    async def ingest_telemetry(
-        event: TelemetryEvent,
-        authorization: str | None = Header(default=None, alias="Authorization"),
-    ) -> dict[str, str]:
-        """Receive and persist typed ADR-005 TelemetryEvents from cloud or edge VisionPipelines."""
-        _require_internal_auth(authorization)
+    # --- Phase 2: Contacts, Incidents, POST-Only Signed Ack, Twilio Webhooks & Dead-Man ---
+
+    @app.post(
+        "/v1/homes/{home_id}/contacts",
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_admin_auth)],
+    )
+    async def upsert_home_contact(home_id: str, body: ContactCreateRequest) -> dict[str, Any]:
+        await _ensure_schema()
+        now_ms = active_clock.now_ms()
+        cid = body.contact_id or str(uuid4())
+        async with active_db.session() as session, session.begin():
+            home = await session.get(HomeRow, home_id)
+            if home is None:
+                session.add(
+                    HomeRow(
+                        home_id=home_id,
+                        display_name=home_id,
+                        created_at_ms=now_ms,
+                        updated_at_ms=now_ms,
+                    )
+                )
+            existing = await session.get(ContactRow, cid)
+            if existing is None:
+                session.add(
+                    ContactRow(
+                        contact_id=cid,
+                        home_id=home_id,
+                        display_name=body.display_name,
+                        phone_e164=body.phone_e164,
+                        email=body.email,
+                        push_subscription_json=body.push_subscription_json,
+                        priority_order=body.priority_order,
+                        channels_json=json.dumps(body.channels),
+                        quiet_hours_start_local=body.quiet_hours_start_local,
+                        quiet_hours_end_local=body.quiet_hours_end_local,
+                        enabled=body.enabled,
+                        created_at_ms=now_ms,
+                        updated_at_ms=now_ms,
+                    )
+                )
+            else:
+                existing.display_name = body.display_name
+                existing.phone_e164 = body.phone_e164
+                existing.email = body.email
+                existing.push_subscription_json = body.push_subscription_json
+                existing.priority_order = body.priority_order
+                existing.channels_json = json.dumps(body.channels)
+                existing.quiet_hours_start_local = body.quiet_hours_start_local
+                existing.quiet_hours_end_local = body.quiet_hours_end_local
+                existing.enabled = body.enabled
+                existing.updated_at_ms = now_ms
+        return {"contact_id": cid, "home_id": home_id, "priority_order": body.priority_order}
+
+    @app.get("/v1/homes/{home_id}/contacts", dependencies=[Depends(require_admin_auth)])
+    async def list_home_contacts(home_id: str) -> dict[str, Any]:
+        await _ensure_schema()
+        async with active_db.session() as session:
+            rows = (
+                (
+                    await session.execute(
+                        select(ContactRow)
+                        .where(ContactRow.home_id == home_id)
+                        .order_by(ContactRow.priority_order.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        return {
+            "home_id": home_id,
+            "contacts": [
+                {
+                    "contact_id": r.contact_id,
+                    "display_name": r.display_name,
+                    "phone_e164": r.phone_e164,
+                    "priority_order": r.priority_order,
+                    "channels": json.loads(r.channels_json),
+                    "enabled": r.enabled,
+                }
+                for r in rows
+            ],
+        }
+
+    @app.get("/v1/homes/{home_id}/incidents", dependencies=[Depends(require_admin_auth)])
+    async def list_home_incidents(home_id: str) -> dict[str, Any]:
+        await _ensure_schema()
+        async with active_db.session() as session:
+            rows = (
+                (
+                    await session.execute(
+                        select(IncidentRow)
+                        .where(IncidentRow.home_id == home_id)
+                        .order_by(IncidentRow.created_at_ms.desc())
+                        .limit(50)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        return {
+            "home_id": home_id,
+            "incidents": [
+                {
+                    "incident_id": r.incident_id,
+                    "camera_id": r.camera_id,
+                    "room_name": r.room_name,
+                    "down_tier": r.down_tier,
+                    "status": r.status,
+                    "stood_back_up_at_ms": r.stood_back_up_at_ms,
+                    "ack_action": r.ack_action,
+                    "acked_by": r.acked_by,
+                    "acked_channel": r.acked_channel,
+                    "created_at_ms": r.created_at_ms,
+                }
+                for r in rows
+            ],
+        }
+
+    @app.post(
+        "/v1/telemetry",
+        status_code=status.HTTP_202_ACCEPTED,
+        dependencies=[Depends(require_internal_auth)],
+    )
+    async def ingest_telemetry(event: TelemetryEvent) -> dict[str, Any]:
+        """Receive ADR-005 TelemetryEvents, persist them, and drive incident escalation."""
         await _ensure_schema()
         received_telemetry.append(event)
         now_ms = active_clock.now_ms()
@@ -537,42 +787,239 @@ def create_app(
                     created_at_ms=now_ms,
                 )
             )
+        incident = await incident_service.handle_telemetry_event(event)
         logger.info(
             "telemetry_event_ingested",
             event_type=event.event_type.value,
             home_id=event.home_id,
             camera_id=event.camera_id,
             down_tier=event.down_tier.value,
+            incident_id=incident.incident_id if incident is not None else None,
         )
-        return {"status": "accepted", "event_id": event.event_id}
+        return {
+            "status": "accepted",
+            "event_id": event.event_id,
+            "incident_id": incident.incident_id if incident is not None else None,
+        }
+
+    @app.post(
+        "/v1/internal/escalations/tick",
+        dependencies=[Depends(require_internal_auth)],
+    )
+    async def tick_escalations() -> dict[str, int]:
+        await _ensure_schema()
+        dispatched = await incident_service.tick_escalations()
+        return {"dispatched": dispatched}
+
+    @app.post(
+        "/v1/internal/deadman/beat",
+        dependencies=[Depends(require_internal_auth)],
+    )
+    async def deadman_beat(body: DeadManBeatRequest) -> dict[str, Any]:
+        await _ensure_schema()
+        ext_ok = await active_watchdog.beat(body.service_name, details=body.details)
+        return {"service_name": body.service_name, "external_ping_ok": ext_ok}
+
+    @app.get(
+        "/v1/internal/deadman/status",
+        dependencies=[Depends(require_admin_auth)],
+    )
+    async def deadman_status() -> dict[str, Any]:
+        await _ensure_schema()
+        statuses = await active_watchdog.evaluate_health()
+        return {
+            "services": [
+                {
+                    "service_name": s.service_name,
+                    "last_heartbeat_ms": s.last_heartbeat_ms,
+                    "age_sec": s.age_sec,
+                    "stale": s.stale,
+                    "external_ping_ok": s.external_ping_ok,
+                }
+                for s in statuses
+            ]
+        }
+
+    # --- POST-Only Signed Incident Ack Endpoints (SMS Link-Preview Safe) ---
+
+    @app.get("/ack/{token}")
+    async def get_ack_incident_view(token: str, response: Response) -> dict[str, Any]:
+        """Read-only incident card & face-blurred frames; NEVER mutates state on GET."""
+        await _ensure_schema()
+        try:
+            claims = ack_signer.verify(token, now_ms=active_clock.now_ms())
+        except AckTokenError as exc:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
+
+        view = await incident_service.record_media_view(
+            incident_id=claims.incident_id,
+            actor=f"{claims.contact_name} ({claims.contact_id})",
+            action="view_incident",
+            channel="web_ack",
+        )
+        if view is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found")
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "incident_id": view.incident_id,
+            "room_name": view.room_name,
+            "down_tier": view.down_tier,
+            "status": view.status,
+            "resident_display_name": view.resident_display_name,
+            "resident_phone_e164": view.resident_phone_e164,
+            "stood_back_up_at_ms": view.stood_back_up_at_ms,
+            "ack_action": view.ack_action,
+            "acked_by": view.acked_by,
+            "acked_channel": view.acked_channel,
+            "acked_at_ms": view.acked_at_ms,
+            "blurred_frames_b64": view.blurred_frames_b64,
+            "created_at_ms": view.created_at_ms,
+            "disclaimer": view.disclaimer,
+            "viewer_contact_name": claims.contact_name,
+        }
+
+    @app.post("/ack/{token}")
+    async def submit_ack_incident(token: str, body: AckSubmitRequest) -> dict[str, Any]:
+        """Explicit POST mutation to acknowledge incident and halt escalation immediately."""
+        await _ensure_schema()
+        try:
+            claims = ack_signer.verify(token, now_ms=active_clock.now_ms())
+        except AckTokenError as exc:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
+
+        updated = await incident_service.acknowledge_incident(
+            incident_id=claims.incident_id,
+            action=body.action,
+            actor=claims.contact_name,
+            channel="web_ack",
+        )
+        if updated is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found")
+        return {
+            "incident_id": updated.incident_id,
+            "status": updated.status,
+            "ack_action": updated.ack_action,
+            "acked_by": updated.acked_by,
+            "acked_channel": updated.acked_channel,
+            "acked_at_ms": updated.acked_at_ms,
+        }
+
+    # --- Twilio Delivery Receipt & Voice DTMF Webhooks (X-Twilio-Signature Verified) ---
+
+    async def _parse_and_verify_twilio_form(
+        request: Request,
+        x_twilio_signature: str | None,
+    ) -> dict[str, str]:
+        if not active_twilio_token:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Twilio webhook authentication not configured",
+            )
+        raw_body = (await request.body()).decode("utf-8", errors="ignore")
+        form_params = {k: v[0] for k, v in parse_qs(raw_body, keep_blank_values=True).items()}
+        if not verify_twilio_signature(
+            request_url=str(request.url),
+            form_params=form_params,
+            signature_header=x_twilio_signature,
+            auth_token=active_twilio_token,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid Twilio signature",
+            )
+        return form_params
+
+    @app.post("/webhooks/twilio/status", status_code=status.HTTP_200_OK)
+    async def twilio_status_webhook(
+        request: Request,
+        x_twilio_signature: str | None = Header(default=None, alias="X-Twilio-Signature"),
+    ) -> dict[str, Any]:
+        await _ensure_schema()
+        form = await _parse_and_verify_twilio_form(request, x_twilio_signature)
+        sid = form.get("MessageSid") or form.get("CallSid") or ""
+        delivery_status = form.get("MessageStatus") or form.get("CallStatus") or "UNKNOWN"
+        error_msg = form.get("ErrorCode") or form.get("ErrorMessage")
+        matched = False
+        if sid:
+            matched = await incident_service.handle_twilio_status_callback(
+                provider_sid=sid,
+                delivery_status=delivery_status,
+                error_message=error_msg,
+            )
+        return {"status": "ok", "matched": matched}
+
+    @app.post("/webhooks/twilio/voice/{incident_id}")
+    async def twilio_voice_prompt(
+        incident_id: str,
+        request: Request,
+        contact_id: str = Query(default=""),
+        x_twilio_signature: str | None = Header(default=None, alias="X-Twilio-Signature"),
+    ) -> Response:
+        await _ensure_schema()
+        await _parse_and_verify_twilio_form(request, x_twilio_signature)
+        async with active_db.session() as session:
+            inc = await session.get(IncidentRow, incident_id)
+        if inc is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found")
+        dtmf_url = f"{api_base}/webhooks/twilio/dtmf/{incident_id}?contact_id={contact_id}"
+        twiml = render_escalation_twiml(
+            resident_name=inc.resident_display_name,
+            room_name=inc.room_name,
+            dtmf_action_url=dtmf_url,
+        )
+        return Response(content=twiml, media_type="application/xml")
+
+    @app.post("/webhooks/twilio/dtmf/{incident_id}")
+    async def twilio_voice_dtmf(
+        incident_id: str,
+        request: Request,
+        contact_id: str = Query(default=""),
+        x_twilio_signature: str | None = Header(default=None, alias="X-Twilio-Signature"),
+    ) -> Response:
+        await _ensure_schema()
+        form = await _parse_and_verify_twilio_form(request, x_twilio_signature)
+        digits = form.get("Digits", "").strip()
+        async with active_db.session() as session:
+            inc = await session.get(IncidentRow, incident_id)
+            contact = await session.get(ContactRow, contact_id) if contact_id else None
+        if inc is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found")
+
+        actor = contact.display_name if contact is not None else (form.get("To") or "Voice Contact")
+        if digits == "1":
+            await incident_service.acknowledge_incident(
+                incident_id=incident_id,
+                action="i_have_got_it",
+                actor=actor,
+                channel="voice_dtmf",
+            )
+        elif digits == "2":
+            await incident_service.acknowledge_incident(
+                incident_id=incident_id,
+                action="false_alarm",
+                actor=actor,
+                channel="voice_dtmf",
+            )
+        twiml = render_dtmf_response_twiml(digits=digits, resident_name=inc.resident_display_name)
+        return Response(content=twiml, media_type="application/xml")
 
     # --- Live Staging Debug Pose Overlay UI (explicit opt-in via HEARTHGUARD_ENABLE_DEBUG_UI) ---
 
-    @app.get("/debug/live", response_class=HTMLResponse)
-    async def debug_live_page(
-        authorization: str | None = Header(default=None, alias="Authorization"),
-    ) -> HTMLResponse:
-        _require_debug_enabled()
-        _require_admin_auth(authorization, allow_basic_challenge=True)
+    @app.get(
+        "/debug/live",
+        response_class=HTMLResponse,
+        dependencies=[Depends(require_debug_admin_auth)],
+    )
+    async def debug_live_page() -> HTMLResponse:
         return HTMLResponse(content=DEBUG_LIVE_HTML, headers={"Cache-Control": "no-store"})
 
-    @app.get("/debug/cameras")
-    async def debug_cameras(
-        response: Response,
-        authorization: str | None = Header(default=None, alias="Authorization"),
-    ) -> dict[str, Any]:
-        _require_debug_enabled()
-        _require_admin_auth(authorization, allow_basic_challenge=True)
+    @app.get("/debug/cameras", dependencies=[Depends(require_debug_admin_auth)])
+    async def debug_cameras(response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = "no-store"
         return {"cameras": debug_hub.list_cameras()}
 
-    @app.get("/debug/snapshot/{camera_id}")
-    async def debug_snapshot(
-        camera_id: str,
-        authorization: str | None = Header(default=None, alias="Authorization"),
-    ) -> Response:
-        _require_debug_enabled()
-        _require_admin_auth(authorization, allow_basic_challenge=True)
+    @app.get("/debug/snapshot/{camera_id}", dependencies=[Depends(require_debug_admin_auth)])
+    async def debug_snapshot(camera_id: str) -> Response:
         frame = debug_hub.get(camera_id)
         if frame is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No frame available")
@@ -582,17 +1029,18 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
-    @app.post("/debug/frame/{camera_id}", status_code=status.HTTP_204_NO_CONTENT)
+    @app.post(
+        "/debug/frame/{camera_id}",
+        status_code=status.HTTP_204_NO_CONTENT,
+        dependencies=[Depends(require_debug_internal_auth)],
+    )
     async def debug_publish_frame(
         camera_id: str,
         request: Request,
-        authorization: str | None = Header(default=None, alias="Authorization"),
         x_camera_state: str = Header(default="ACTIVE", alias="X-Camera-State"),
         x_person_count: int = Header(default=0, alias="X-Person-Count"),
         x_inference_ms: float = Header(default=0.0, alias="X-Inference-Ms"),
     ) -> Response:
-        _require_debug_enabled()
-        _require_internal_auth(authorization)
         jpeg_bytes = await request.body()
         if not jpeg_bytes:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Empty frame")

@@ -72,3 +72,22 @@ jobs:
           push: false
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  web-pwa-check:
+    name: Typecheck & Build Incident PWA (Next.js)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install web dependencies & strict TypeScript check
+        working-directory: apps/web
+        run: |
+          npm install
+          npm run typecheck
+          npm run build

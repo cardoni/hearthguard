@@ -1,0 +1,10 @@
+{
+  "name": "HearthGuard Senior Safety",
+  "short_name": "HearthGuard",
+  "description": "Video-only senior fall & safety monitoring dashboard and incident response PWA",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b1120",
+  "theme_color": "#0f172a",
+  "lang": "en-US"
+}
