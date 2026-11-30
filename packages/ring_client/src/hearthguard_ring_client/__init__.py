@@ -1,6 +1,7 @@
 """HearthGuard Ring Partner API client, dual-mode OAuth, video-only transports, and FrameSource."""
 
 from hearthguard_ring_client.auth import (
+    DEFAULT_RING_NONCE_MAX_SKEW_SEC,
     AuthLinkingStrategy,
     OAuthTokenResponse,
     PartnerInitiatedPkceStrategy,
@@ -10,8 +11,11 @@ from hearthguard_ring_client.auth import (
     RingInitiatedLinkingStrategy,
     RingRefreshGrantRevokedError,
     RingUnauthorizedError,
+    compute_ring_account_link_nonce,
     compute_ring_nonce_signature,
     generate_pkce_pair,
+    parse_ring_link_timestamp_ms,
+    verify_ring_account_link_nonce,
     verify_ring_nonce_signature,
     verify_ring_webhook_signature,
 )
@@ -20,10 +24,12 @@ from hearthguard_ring_client.ring_partner import (
     DiscoveredCamera,
     RingHistoryEvent,
     RingPartnerClient,
+    RingWebhookEvent,
     RtspsAuthStrategy,
     StreamBudgetManager,
     WhepSession,
     assert_sdp_video_only,
+    parse_ring_webhook_payload,
 )
 from hearthguard_ring_client.source import (
     CameraSource,
@@ -41,6 +47,7 @@ from hearthguard_ring_client.transports import (
 )
 
 __all__ = [
+    "DEFAULT_RING_NONCE_MAX_SKEW_SEC",
     "AuthLinkingStrategy",
     "CameraSource",
     "DiscoveredCamera",
@@ -59,6 +66,7 @@ __all__ = [
     "RingPartnerClient",
     "RingRefreshGrantRevokedError",
     "RingUnauthorizedError",
+    "RingWebhookEvent",
     "RtspsAuthStrategy",
     "SnapshotResult",
     "StreamBudgetManager",
@@ -68,9 +76,13 @@ __all__ = [
     "assert_sdp_video_only",
     "build_rtsps_open_spec",
     "build_video_only_whep_sdp_offer",
+    "compute_ring_account_link_nonce",
     "compute_ring_nonce_signature",
     "detect_ir_night_mode",
     "generate_pkce_pair",
+    "parse_ring_link_timestamp_ms",
+    "parse_ring_webhook_payload",
+    "verify_ring_account_link_nonce",
     "verify_ring_nonce_signature",
     "verify_ring_webhook_signature",
 ]

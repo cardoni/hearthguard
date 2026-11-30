@@ -22,7 +22,7 @@ from hearthguard_backend.app import create_app
 from hearthguard_core.clock import SimulatedClock
 from hearthguard_core.config import CameraConfig, HomeConfig
 from hearthguard_core.crypto import TokenCipher, generate_encryption_key_b64
-from hearthguard_core.db.models import TelemetryEventRow
+from hearthguard_core.db.models import CameraRow, RingAccountRow, TelemetryEventRow
 from hearthguard_core.db.session import DatabaseManager
 from hearthguard_core.schemas import (
     CameraProvider,
@@ -31,7 +31,12 @@ from hearthguard_core.schemas import (
 )
 from hearthguard_ring_client.auth import (
     RingAuthConfig,
+    RingAuthError,
+    RingInitiatedLinkingStrategy,
+    compute_ring_account_link_nonce,
     compute_ring_nonce_signature,
+    generate_pkce_pair,
+    verify_ring_account_link_nonce,
     verify_ring_nonce_signature,
 )
 from hearthguard_ring_client.fake_server import FakeRingPartnerServer, sign_ring_webhook
@@ -360,3 +365,237 @@ async def test_power_aware_snapshot_history_poller_backoff_and_video_only_transp
         assert not verify_ring_nonce_signature("nonce_xyz", "wrong", "hmac_key_1")
     finally:
         await ring_client.aclose()
+
+
+async def test_phase1_ring_driven_oneway_account_linking_e2e() -> None:
+    """Verify Ring Private/Public App one-way flow: POST /auth/ring/token -> GET /auth/ring/link -> /auth/ring/home."""
+    clock = SimulatedClock(start_ms=1_771_130_906_289)
+    hmac_secret = "staging_oneway_hmac_key"
+    fake_ring = FakeRingPartnerServer(clock=clock)
+    db = DatabaseManager("sqlite+aiosqlite:///:memory:")
+    await db.create_schema()
+    cipher = TokenCipher.from_b64_keyring({"k1": generate_encryption_key_b64()}, primary_kid="k1")
+    ring_client = RingPartnerClient(
+        http_client=httpx.AsyncClient(transport=fake_ring.as_httpx_transport()),
+        base_backoff_sec=0.001,
+    )
+    auth_cfg = RingAuthConfig(
+        client_id="ring_private_client_123",
+        client_secret="ring_private_secret_456",
+        redirect_uri="https://example.com/auth/ring/callback",
+    )
+    app = create_app(
+        webhook_hmac_secret=hmac_secret,
+        internal_api_key="int_key",
+        admin_api_key="adm_key",
+        public_web_base_url="https://app.example.com",
+        public_api_base_url="https://api.example.com",
+        db=db,
+        cipher=cipher,
+        ring_client=ring_client,
+        auth_config=auth_cfg,
+        clock=clock,
+    )
+
+    with pytest.raises(RingAuthError):
+        RingInitiatedLinkingStrategy().build_authorize_url(auth_cfg, generate_pkce_pair())
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as api:
+        # 1. Wrong client_id rejected (401); missing code rejected (400)
+        r_bad_client = await api.post(
+            "/auth/ring/token",
+            data={"code": "ring_oneway_code_ok", "client_id": "wrong_client"},
+        )
+        assert r_bad_client.status_code == 401
+
+        r_no_code = await api.post(
+            "/auth/ring/token",
+            data={"client_id": "ring_private_client_123"},
+        )
+        assert r_no_code.status_code == 400
+
+        # 2. Valid Ring-driven POST /auth/ring/token exchanges code, resolves /v1/users/me;
+        #    Ring withholds shared cameras (0 synced) until two-step app-integrations activation!
+        r_tok = await api.post(
+            "/auth/ring/token",
+            data={"code": "ring_oneway_code_ok", "client_id": "ring_private_client_123"},
+        )
+        assert r_tok.status_code == 200
+        tok_body = r_tok.json()
+        assert tok_body["status"] == "ok"
+        assert tok_body["mode"] == "ring_initiated"
+        assert tok_body["ring_account_id"] == "ring_acct_oneway_01"
+        assert tok_body["cameras_synced"] == 0
+        assert tok_body["token_version"] == 1
+        assert fake_ring.accounts["ring_acct_oneway_01"].integration_status == "pending"
+        home_id = tok_body["home_id"]
+
+        # Verify persisted linking_mode and encrypted tokens
+        async with db.session() as session:
+            acct_row = await session.get(RingAccountRow, "ring_acct_oneway_01")
+            assert acct_row is not None
+            assert acct_row.linking_mode == "ring_initiated"
+            assert acct_row.home_id == home_id
+
+        # 3. Single-use code replay rejected cleanly
+        r_replay = await api.post(
+            "/auth/ring/token",
+            data={"code": "ring_oneway_code_ok", "client_id": "ring_private_client_123"},
+        )
+        assert r_replay.status_code == 400
+
+        # 4. Re-linking the same Ring account reuses existing home_id and bumps token_version
+        fake_ring.valid_ring_initiated_codes["ring_oneway_relink_02"] = "ring_acct_oneway_01"
+        r_relink = await api.post(
+            "/auth/ring/token",
+            data={"code": "ring_oneway_relink_02", "client_id": "ring_private_client_123"},
+        )
+        assert r_relink.status_code == 200
+        assert r_relink.json()["home_id"] == home_id
+        assert r_relink.json()["token_version"] == 2
+
+        # 5. GET /auth/ring/link verifies HMAC-SHA256 nonce + 600s window WITHOUT mutating Ring state
+        time_str = str(clock.now_ms())
+        valid_nonce = compute_ring_account_link_nonce(time_str, "ring_acct_oneway_01", hmac_secret)
+        assert "=" not in valid_nonce
+        assert verify_ring_account_link_nonce(
+            nonce=valid_nonce,
+            time_str=time_str,
+            ring_account_id="ring_acct_oneway_01",
+            hmac_secret=hmac_secret,
+            now_ms=clock.now_ms(),
+        )
+
+        r_link_initial = await api.get(
+            "/auth/ring/link",
+            params={"nonce": valid_nonce, "time": time_str},
+            headers={"Accept": "text/html"},
+        )
+        assert r_link_initial.status_code == 200
+        assert r_link_initial.headers.get("cache-control") == "no-store"
+        assert "innerHTML" not in r_link_initial.text
+        assert 'action="/auth/ring/link/complete"' in r_link_initial.text
+        assert fake_ring.accounts["ring_acct_oneway_01"].integration_status == "pending"
+
+        # 6. POST /auth/ring/link/complete runs Ring POST + PATCH /v1/accounts/me/app-integrations -> Active + 2 cameras!
+        r_complete = await api.post(
+            "/auth/ring/link/complete",
+            data={"nonce": valid_nonce, "time": time_str},
+            headers={"Accept": "application/json"},
+        )
+        assert r_complete.status_code == 200
+        assert r_complete.headers.get("cache-control") == "no-store"
+        comp_body = r_complete.json()
+        assert comp_body["status"] == "completed"
+        assert comp_body["ring_account_id"] == "ring_acct_oneway_01"
+        assert comp_body["home_id"] == home_id
+        assert comp_body["camera_count"] == 2
+        assert fake_ring.accounts["ring_acct_oneway_01"].integration_status == "completed"
+        assert fake_ring.accounts["ring_acct_oneway_01"].claimed_account_identifier == home_id
+        assert fake_ring.accounts["ring_acct_oneway_01"].claimed_nonce == valid_nonce
+
+        # Idempotent retry (Ring POST returns 409 -> PATCH still completes cleanly & returns HTML)
+        r_complete_html = await api.post(
+            "/auth/ring/link/complete",
+            data={"nonce": valid_nonce, "time": time_str},
+            headers={"Accept": "text/html"},
+        )
+        assert r_complete_html.status_code == 200
+        assert "Ring Account Active" in r_complete_html.text
+        assert "Living Room Indoor Cam" in r_complete_html.text
+
+        # HTML view escapes untrusted camera names cleanly
+        async with db.session() as session, session.begin():
+            cam_row = await session.get(CameraRow, "ring_cam_living_01")
+            assert cam_row is not None
+            cam_row.room_name = "<script>alert(1)</script> Living"
+
+        r_link_html = await api.get(
+            "/auth/ring/link",
+            params={"nonce": valid_nonce, "time": time_str},
+            headers={"Accept": "text/html"},
+        )
+        assert r_link_html.status_code == 200
+        assert r_link_html.headers.get("cache-control") == "no-store"
+        # Already completed -> renders Active directly without re-submitting spent nonce
+        assert "Ring Account Active" in r_link_html.text
+        assert 'action="/auth/ring/link/complete"' not in r_link_html.text
+        assert "never automatically calls 911" in r_link_html.text
+        assert "<script>alert(1)</script>" not in r_link_html.text
+        assert "&lt;script&gt;alert(1)&lt;/script&gt; Living" in r_link_html.text
+
+        # Verify Ring JSON:API webhook envelope (`meta` + `data`) is parsed & enqueued
+        jsonapi_webhook = {
+            "meta": {
+                "version": "1.1",
+                "request_id": "req_jsonapi_001",
+                "account_id": "ring_acct_oneway_01",
+            },
+            "data": {
+                "id": "ring_cam_living_01_human_1796033413906",
+                "type": "motion_detected",
+                "attributes": {
+                    "source": "ring_cam_living_01",
+                    "source_type": "devices",
+                    "timestamp": clock.now_ms(),
+                    "sub_type": "human",
+                    "component_ids": ["0"],
+                },
+            },
+        }
+        raw_ja, sig_ja = sign_ring_webhook(jsonapi_webhook, hmac_secret)
+        r_ja = await api.post("/webhooks/ring", content=raw_ja, headers={"X-Signature": sig_ja})
+        assert r_ja.status_code == 200
+        assert r_ja.json()["status"] == "accepted"
+        assert r_ja.json()["request_id"] == "req_jsonapi_001"
+        assert r_ja.json()["job_id"] is not None
+
+        r_link_json = await api.get(
+            "/auth/ring/link",
+            params={"nonce": valid_nonce, "time": time_str, "format": "json"},
+        )
+        assert r_link_json.status_code == 200
+        assert r_link_json.headers.get("cache-control") == "no-store"
+        assert r_link_json.json()["status"] == "completed"
+        assert r_link_json.json()["ring_account_id"] == "ring_acct_oneway_01"
+        assert r_link_json.json()["home_id"] == home_id
+        assert r_link_json.json()["camera_count"] == 2
+
+        # Tampered nonce & non-numeric timestamp rejected with 401
+        r_bad_nonce = await api.get(
+            "/auth/ring/link",
+            params={"nonce": "tampered_nonce", "time": time_str},
+        )
+        assert r_bad_nonce.status_code == 401
+
+        r_bad_complete = await api.post(
+            "/auth/ring/link/complete",
+            data={"nonce": "tampered_nonce", "time": time_str},
+        )
+        assert r_bad_complete.status_code == 401
+
+        r_bad_time = await api.get(
+            "/auth/ring/link",
+            params={"nonce": valid_nonce, "time": "not_a_timestamp"},
+        )
+        assert r_bad_time.status_code == 401
+
+        # Expired timestamp (>600s) rejected with 401
+        clock.advance(601.0)
+        r_expired = await api.get(
+            "/auth/ring/link",
+            params={"nonce": valid_nonce, "time": time_str},
+        )
+        assert r_expired.status_code == 401
+
+        # 7. GET /auth/ring/home returns video-only + general-wellness landing page
+        r_home = await api.get("/auth/ring/home")
+        assert r_home.status_code == 200
+        assert r_home.headers.get("cache-control") == "no-store"
+        assert "Strictly video-only" in r_home.text
+        assert "never automatically calls 911" in r_home.text
+        assert "https://app.example.com" in r_home.text
+
+    await ring_client.aclose()
+    await db.dispose()

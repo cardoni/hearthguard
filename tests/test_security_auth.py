@@ -79,6 +79,17 @@ async def test_unconfigured_keys_fail_closed_with_503_and_debug_defaults_404() -
         assert (
             await api.get("/auth/ring/start", params={"home_id": "home_demo"})
         ).status_code == 503
+        assert (
+            await api.post("/auth/ring/token", data={"code": "c", "client_id": "cid"})
+        ).status_code == 503
+        assert (
+            await api.get("/auth/ring/link", params={"nonce": "abc", "time": "1771130906289"})
+        ).status_code == 503
+        assert (
+            await api.post(
+                "/auth/ring/link/complete", data={"nonce": "abc", "time": "1771130906289"}
+            )
+        ).status_code == 503
         assert (await api.get("/v1/homes/home_demo/cameras")).status_code == 503
         assert (await api.post("/v1/ring/accounts/acct_1/sync-devices")).status_code == 503
 

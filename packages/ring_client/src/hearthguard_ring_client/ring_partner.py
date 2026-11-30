@@ -64,6 +64,78 @@ class RingHistoryEvent(BaseModel):
     component_ids: list[str] = Field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class RingWebhookEvent:
+    """Normalized Ring webhook event supporting both JSON:API (`meta`/`data`) and flat payloads."""
+
+    request_id: str
+    event_type: str
+    sub_type: str
+    camera_id: str | None
+    account_id: str | None = None
+    timestamp_ms: int | None = None
+    component_ids: tuple[str, ...] = ()
+
+
+def parse_ring_webhook_payload(payload: dict[str, Any]) -> RingWebhookEvent:
+    """Parse Ring Partner API JSON:API webhook envelope (`meta` + `data`) or legacy flat payload."""
+    raw_meta = payload.get("meta")
+    meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+    raw_data = payload.get("data")
+    data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+    raw_data_attrs = data.get("attributes")
+    data_attrs: dict[str, Any] = raw_data_attrs if isinstance(raw_data_attrs, dict) else {}
+    raw_top_attrs = payload.get("attributes")
+    top_attrs: dict[str, Any] = raw_top_attrs if isinstance(raw_top_attrs, dict) else {}
+    attrs: dict[str, Any] = data_attrs or top_attrs
+
+    request_id = str(meta.get("request_id") or payload.get("request_id") or "").strip()
+    account_id = str(meta.get("account_id") or payload.get("account_id") or "").strip() or None
+    event_type = str(
+        data.get("type")
+        or data_attrs.get("event_type")
+        or payload.get("type")
+        or top_attrs.get("event_type")
+        or "unknown"
+    ).strip()
+    sub_type = str(attrs.get("sub_type") or "").strip()
+
+    camera_id_raw = (
+        data_attrs.get("source") or payload.get("source") or top_attrs.get("source") or ""
+    )
+    if not camera_id_raw:
+        raw_rels = data.get("relationships")
+        rels: dict[str, Any] = raw_rels if isinstance(raw_rels, dict) else {}
+        for rel_key in ("device", "devices"):
+            rel_obj = rels.get(rel_key)
+            if isinstance(rel_obj, dict):
+                rel_data = rel_obj.get("data")
+                if isinstance(rel_data, dict) and rel_data.get("id"):
+                    camera_id_raw = rel_data["id"]
+                    break
+    camera_id = str(camera_id_raw).strip() or None
+
+    raw_ts = attrs.get("timestamp") or payload.get("timestamp")
+    ts_ms: int | None = None
+    if isinstance(raw_ts, int):
+        ts_ms = raw_ts
+    elif isinstance(raw_ts, str) and raw_ts.strip().isdigit():
+        ts_ms = int(raw_ts.strip())
+
+    raw_comps = attrs.get("component_ids")
+    comp_ids = tuple(str(c) for c in raw_comps) if isinstance(raw_comps, list) else ()
+
+    return RingWebhookEvent(
+        request_id=request_id,
+        event_type=event_type,
+        sub_type=sub_type,
+        camera_id=camera_id,
+        account_id=account_id,
+        timestamp_ms=ts_ms,
+        component_ids=comp_ids,
+    )
+
+
 class WhepSession(BaseModel):
     """Active WHEP WebRTC egress session handle."""
 
@@ -148,6 +220,12 @@ class RingPartnerClient:
 
     def build_devices_url(self) -> str:
         return f"{self.base_url}/v1/devices?include=status,capabilities,location,configurations"
+
+    def build_current_user_url(self) -> str:
+        return f"{self.base_url}/v1/users/me"
+
+    def build_app_integrations_url(self) -> str:
+        return f"{self.base_url}/v1/accounts/me/app-integrations"
 
     def build_history_events_url(self, device_id: str) -> str:
         return f"{self.base_url}/v1/history/devices/{device_id}/events"
@@ -251,6 +329,143 @@ class RingPartnerClient:
             or payload.get("account_id")
             or payload.get("sub"),
         )
+
+    async def exchange_ring_initiated_code(
+        self,
+        *,
+        auth_config: RingAuthConfig,
+        code: str,
+    ) -> OAuthTokenResponse:
+        """Exchange Ring-driven one-way linking authorization code at https://oauth.ring.com/oauth/token."""
+        resp = await self._request_with_backoff(
+            "POST",
+            auth_config.token_url,
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": auth_config.client_id,
+                "client_secret": auth_config.client_secret,
+            },
+        )
+        if resp.status_code >= 400:
+            raise RingAuthError(
+                f"Ring-initiated token exchange failed ({resp.status_code}): {resp.text[:300]}"
+            )
+        payload = resp.json()
+        return OAuthTokenResponse(
+            access_token=str(payload["access_token"]),
+            refresh_token=str(payload["refresh_token"]),
+            expires_in=int(payload.get("expires_in", 14400)),
+            token_type=str(payload.get("token_type", "Bearer")),
+            scope=str(payload.get("scope", "")),
+            ring_account_id=payload.get("ring_account_id")
+            or payload.get("account_id")
+            or payload.get("sub"),
+        )
+
+    async def get_current_user_account_id(self, access_token: str) -> str:
+        """Fetch stable Ring Account ID via GET /v1/users/me (never persists or logs email/PII).
+
+        TODO(verify): Confirm JSON:API `data.id` field on first live staging link.
+        """
+        resp = await self._request_with_backoff(
+            "GET",
+            self.build_current_user_url(),
+            access_token=access_token,
+        )
+        if resp.status_code >= 400:
+            raise RingAuthError(f"GET /v1/users/me failed ({resp.status_code}): {resp.text[:300]}")
+        body = resp.json()
+        account_id = ""
+        if isinstance(body, dict):
+            data_obj = body.get("data")
+            if isinstance(data_obj, dict):
+                attrs = data_obj.get("attributes")
+                attrs_dict = attrs if isinstance(attrs, dict) else {}
+                account_id = str(
+                    data_obj.get("id")
+                    or attrs_dict.get("account_id")
+                    or attrs_dict.get("ring_account_id")
+                    or ""
+                ).strip()
+            if not account_id:
+                account_id = str(body.get("account_id") or body.get("id") or "").strip()
+        if not account_id:
+            raise RingAuthError("GET /v1/users/me response did not include a Ring account ID")
+        return account_id
+
+    async def complete_app_integration(
+        self,
+        access_token: str,
+        *,
+        account_identifier: str,
+        nonce: str,
+    ) -> str:
+        """Execute Ring's mandatory two-step App-Integrations activation (POST -> PATCH completed).
+
+        1. POST /v1/accounts/me/app-integrations verifies the nonce & activates device consents
+           (status -> `awaiting`).
+        2. PATCH /v1/accounts/me/app-integrations sets `status = "completed"` (Active in Ring app).
+        """
+        url = self.build_app_integrations_url()
+        post_resp = await self._request_with_backoff(
+            "POST",
+            url,
+            access_token=access_token,
+            json_body={
+                "account_identifier": account_identifier,
+                "nonce": nonce,
+            },
+        )
+        current_status = ""
+        if post_resp.status_code in (200, 201):
+            try:
+                body = post_resp.json()
+            except ValueError:
+                body = {}
+            if isinstance(body, dict):
+                data_obj = body.get("data")
+                if isinstance(data_obj, dict):
+                    attrs = data_obj.get("attributes")
+                    if isinstance(attrs, dict):
+                        current_status = str(attrs.get("status") or "").strip().lower()
+                if not current_status:
+                    current_status = str(body.get("status") or "").strip().lower()
+        elif post_resp.status_code == 409:
+            # Already initialized/claimed in a previous attempt; proceed to PATCH completed.
+            logger.info("ring_app_integration_already_initialized", status_code=409)
+            current_status = "awaiting"
+        else:
+            logger.warning(
+                "ring_app_integration_post_failed",
+                status_code=post_resp.status_code,
+                response_snippet=post_resp.text[:300],
+            )
+            raise RingAuthError(
+                f"POST /v1/accounts/me/app-integrations failed ({post_resp.status_code}): "
+                f"{post_resp.text[:300]}"
+            )
+
+        if current_status == "completed":
+            return "completed"
+
+        patch_resp = await self._request_with_backoff(
+            "PATCH",
+            url,
+            access_token=access_token,
+            json_body={"status": "completed"},
+        )
+        if patch_resp.status_code not in (200, 201, 204):
+            logger.warning(
+                "ring_app_integration_patch_failed",
+                status_code=patch_resp.status_code,
+                response_snippet=patch_resp.text[:300],
+            )
+            raise RingAuthError(
+                f"PATCH /v1/accounts/me/app-integrations failed ({patch_resp.status_code}): "
+                f"{patch_resp.text[:300]}"
+            )
+        return "completed"
 
     async def refresh_access_token(
         self,

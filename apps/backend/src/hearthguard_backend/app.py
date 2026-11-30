@@ -15,7 +15,9 @@ Implements Phases 1 & 2 (ADR-001, ADR-004, ADR-005):
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
+import html
 import json
 import os
 from collections.abc import AsyncIterator
@@ -28,7 +30,7 @@ from uuid import uuid4
 import structlog
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select, text
 
@@ -70,6 +72,7 @@ from hearthguard_core.db.models import (
     HomeStateRow,
     IncidentRow,
     MediaAuditLogRow,
+    RingAccountRow,
     TelemetryEventRow,
 )
 from hearthguard_core.db.queue import DurableJobQueue
@@ -79,11 +82,13 @@ from hearthguard_ring_client.auth import (
     PartnerInitiatedPkceStrategy,
     PkcePair,
     RingAuthConfig,
+    RingAuthError,
+    RingInitiatedLinkingStrategy,
     RingUnauthorizedError,
     generate_pkce_pair,
     verify_ring_webhook_signature,
 )
-from hearthguard_ring_client.ring_partner import RingPartnerClient
+from hearthguard_ring_client.ring_partner import RingPartnerClient, parse_ring_webhook_payload
 
 logger = structlog.get_logger(__name__)
 
@@ -218,6 +223,164 @@ def _verify_admin_authorization(authorization: str | None, expected_key: str) ->
     if not sep:
         return False
     return hmac.compare_digest(password.encode("utf-8"), expected_key.encode("utf-8"))
+
+
+def _render_ring_link_html(
+    *,
+    home_id: str,
+    camera_names: list[str],
+    home_url: str,
+    nonce: str = "",
+    time_str: str = "",
+    completed: bool = False,
+) -> str:
+    safe_home = html.escape(home_id)
+    if camera_names:
+        items = "".join(f"<li>{html.escape(name)}</li>" for name in camera_names)
+        cam_html = f'<ul id="cam-list">{items}</ul>'
+    else:
+        cam_html = (
+            '<div id="cam-list"><p>Activating Ring camera permissions...</p></div>'
+            if not completed and nonce and time_str
+            else '<div id="cam-list"><p>No cameras synced yet. They will appear automatically '
+            "once shared in Ring.</p></div>"
+        )
+    link_block = ""
+    if home_url.startswith(("https://", "http://")):
+        safe_url = html.escape(home_url, quote=True)
+        link_block = f'<p><a href="{safe_url}">Open HearthGuard Home</a></p>'
+
+    action_block = ""
+    script_block = ""
+    if not completed and nonce and time_str:
+        safe_nonce = html.escape(nonce, quote=True)
+        safe_time = html.escape(time_str, quote=True)
+        action_block = (
+            '<p id="link-status">Activating your Ring integration and syncing shared cameras...</p>'
+            '<form id="link-complete-form" method="post" action="/auth/ring/link/complete">'
+            f'<input type="hidden" name="nonce" value="{safe_nonce}">'
+            f'<input type="hidden" name="time" value="{safe_time}">'
+            '<button id="complete-btn" type="submit" '
+            'style="padding:.65rem 1.1rem;border-radius:8px;border:none;background:#111;'
+            'color:#fff;font-size:1rem;cursor:pointer">Finish Connecting to Ring</button>'
+            "</form>"
+        )
+        script_block = (
+            "<script>"
+            "(function(){"
+            "var form=document.getElementById('link-complete-form');"
+            "var statusEl=document.getElementById('link-status');"
+            "var headingEl=document.getElementById('link-heading');"
+            "var countEl=document.getElementById('cam-heading');"
+            "var listEl=document.getElementById('cam-list');"
+            "var btn=document.getElementById('complete-btn');"
+            "if(!form||!window.fetch){return;}"
+            "var body=new URLSearchParams({"
+            "nonce:form.elements.namedItem('nonce').value,"
+            "time:form.elements.namedItem('time').value"
+            "});"
+            "btn.disabled=true;"
+            "fetch('/auth/ring/link/complete',{"
+            "method:'POST',"
+            "headers:{'Accept':'application/json','Content-Type':'application/x-www-form-urlencoded'},"
+            "body:body.toString()"
+            "}).then(function(r){"
+            "return r.json().then(function(d){return {ok:r.ok,data:d};});"
+            "}).then(function(res){"
+            "if(!res.ok){"
+            "statusEl.textContent='Could not complete activation automatically ('+"
+            "(res.data&&res.data.detail?res.data.detail:'error')+'). Tap below to retry.';"
+            "btn.disabled=false;return;}"
+            "var cams=(res.data&&res.data.cameras)||[];"
+            "headingEl.textContent='Ring Account Active';"
+            "statusEl.textContent='Integration completed! You can return to the Ring app now.';"
+            "form.style.display='none';"
+            "countEl.textContent='Connected Cameras ('+cams.length+')';"
+            "if(cams.length>0){"
+            "var ul=document.createElement('ul');"
+            "cams.forEach(function(c){"
+            "var li=document.createElement('li');"
+            "li.textContent=c.room_name||c.name||c.camera_id||c.device_id||'Ring Camera';"
+            "ul.appendChild(li);});"
+            "listEl.replaceChildren(ul);"
+            "}else{"
+            "var p=document.createElement('p');"
+            "p.textContent='Integration is active. Share cameras in the Ring app to start monitoring.';"
+            "listEl.replaceChildren(p);}"
+            "}).catch(function(){"
+            "statusEl.textContent='Tap Finish Connecting to Ring to complete activation.';"
+            "btn.disabled=false;});"
+            "})();"
+            "</script>"
+        )
+
+    heading = "Ring Account Active" if completed else "Ring Account Linked"
+    return (
+        "<!DOCTYPE html>"
+        '<html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        "<title>HearthGuard — Ring Connected</title>"
+        "<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:560px;"
+        "margin:2rem auto;padding:0 1rem;color:#111;line-height:1.5}"
+        ".card{border:1px solid #d4d4d8;border-radius:12px;padding:1.25rem;background:#fafafa}"
+        ".note{font-size:.875rem;color:#52525b;margin-top:1rem}</style></head>"
+        "<body><div class='card'>"
+        f"<h1 id='link-heading'>{heading}</h1>"
+        f"<p>Your Ring cameras are connected to HearthGuard (<strong>{safe_home}</strong>).</p>"
+        f"{action_block}"
+        f"<h2 id='cam-heading'>Connected Cameras ({len(camera_names)})</h2>{cam_html}"
+        f"{link_block}"
+        "<p class='note'>HearthGuard is strictly video-only (zero audio capture, zero facial "
+        "recognition) and is a general-wellness monitoring tool—it does not diagnose medical "
+        "conditions and never automatically calls 911.</p>"
+        f"</div>{script_block}</body></html>"
+    )
+
+
+def _render_ring_home_html(*, web_base: str) -> str:
+    dashboard_block = ""
+    is_local_env = os.environ.get("HEARTHGUARD_ENV", "local").strip().lower() in {
+        "",
+        "local",
+        "dev",
+        "development",
+        "test",
+    }
+    is_localhost_url = web_base.startswith(("http://localhost", "http://127.0.0.1"))
+    if web_base.startswith(("https://", "http://")) and (is_local_env or not is_localhost_url):
+        safe_url = html.escape(web_base, quote=True)
+        dashboard_block = f'<p><a href="{safe_url}">Open HearthGuard Dashboard</a></p>'
+    return (
+        "<!DOCTYPE html>"
+        '<html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        "<title>HearthGuard — Ring Integration</title>"
+        "<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:560px;"
+        "margin:2rem auto;padding:0 1rem;color:#111;line-height:1.5}"
+        ".card{border:1px solid #d4d4d8;border-radius:12px;padding:1.25rem;background:#fafafa}"
+        ".note{font-size:.875rem;color:#52525b;margin-top:1rem}</style></head>"
+        "<body><div class='card'>"
+        "<h1>HearthGuard</h1>"
+        "<p>Video-only senior-safety monitoring for Ring cameras.</p>"
+        "<ul>"
+        "<li>Strictly video-only (zero audio decode or recording)</li>"
+        "<li>No facial recognition or biometrics; faces blurred on incident frames</li>"
+        "<li>Manage camera permissions or disconnect anytime in the Ring app</li>"
+        "</ul>"
+        f"{dashboard_block}"
+        "<p class='note'>General-wellness monitoring tool only. HearthGuard never automatically "
+        "calls 911—always contact emergency services directly in an emergency.</p>"
+        "</div></body></html>"
+    )
+
+
+def _has_real_ring_oauth_creds(auth_config: RingAuthConfig) -> bool:
+    return (
+        bool(auth_config.client_id.strip())
+        and auth_config.client_id != "unconfigured_client_id"
+        and bool(auth_config.client_secret.strip())
+        and auth_config.client_secret != "unconfigured_client_secret"
+    )
 
 
 def _default_cipher() -> TokenCipher:
@@ -368,6 +531,7 @@ def create_app(
     )
     debug_hub = DebugFrameHub()
     pending_oauth: dict[str, _PendingOAuthState] = {}
+    completed_ring_accounts: set[str] = set()
     received_telemetry: list[TelemetryEvent] = []
     schema_ready = False
 
@@ -577,11 +741,11 @@ def create_app(
                 detail="Invalid JSON payload",
             ) from exc
 
-        req_id = str(payload.get("request_id") or "")
-        event_type = str(payload.get("type") or "unknown")
-        attrs = payload.get("attributes") if isinstance(payload.get("attributes"), dict) else {}
-        sub_type = str(attrs.get("sub_type") or "")
-        camera_id = str(payload.get("source") or attrs.get("source") or "") or None
+        parsed_wh = parse_ring_webhook_payload(payload)
+        req_id = parsed_wh.request_id
+        event_type = parsed_wh.event_type
+        sub_type = parsed_wh.sub_type
+        camera_id = parsed_wh.camera_id
         now_ms = active_clock.now_ms()
 
         job_type: str | None = None
@@ -732,6 +896,358 @@ def create_app(
             "token_version": stored.token_version,
             "cameras": synced,
         }
+
+    @app.post("/auth/ring/token", status_code=status.HTTP_200_OK)
+    async def ring_oneway_token_exchange(request: Request) -> dict[str, Any]:
+        """Ring-Driven Token Exchange URL: receive Ring's auth code and trade it immediately."""
+        await _ensure_schema()
+        if not _has_real_ring_oauth_creds(active_auth_config):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Ring OAuth credentials not configured",
+            )
+
+        raw_body = await request.body()
+        content_type = request.headers.get("content-type", "").lower()
+        code = ""
+        client_id = ""
+        if "application/json" in content_type:
+            try:
+                parsed_json = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid JSON payload",
+                ) from exc
+            if isinstance(parsed_json, dict):
+                code = str(parsed_json.get("code") or "").strip()
+                client_id = str(parsed_json.get("client_id") or "").strip()
+        else:
+            parsed_form = parse_qs(raw_body.decode("utf-8", errors="ignore"))
+            code = str((parsed_form.get("code") or [""])[0]).strip()
+            client_id = str((parsed_form.get("client_id") or [""])[0]).strip()
+
+        if not client_id or not hmac.compare_digest(
+            client_id.encode("utf-8"), active_auth_config.client_id.encode("utf-8")
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid Ring client_id",
+            )
+        if not code:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Missing authorization code",
+            )
+
+        try:
+            token_resp = await active_ring_client.exchange_ring_initiated_code(
+                auth_config=active_auth_config,
+                code=code,
+            )
+        except RingAuthError as exc:
+            logger.warning("ring_oneway_token_exchange_failed", error=str(exc))
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Ring authorization code exchange failed",
+            ) from exc
+
+        ring_account_id = ""
+        try:
+            ring_account_id = await active_ring_client.get_current_user_account_id(
+                token_resp.access_token
+            )
+        except Exception as exc:
+            logger.warning("ring_users_me_lookup_failed", error=str(exc))
+            ring_account_id = (token_resp.ring_account_id or "").strip()
+        if not ring_account_id:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Unable to resolve Ring account ID",
+            )
+
+        now_ms = active_clock.now_ms()
+        async with active_db.session() as session, session.begin():
+            existing_acct = await session.get(RingAccountRow, ring_account_id)
+            if existing_acct is not None:
+                home_id = existing_acct.home_id
+                org_id = existing_acct.org_id
+            else:
+                digest = hashlib.sha256(ring_account_id.encode("utf-8")).hexdigest()[:12]
+                home_id = f"home_ring_{digest}"
+                org_id = "family_default"
+                if await session.get(HomeRow, home_id) is None:
+                    session.add(
+                        HomeRow(
+                            home_id=home_id,
+                            org_id=org_id,
+                            display_name="Ring Home",
+                            created_at_ms=now_ms,
+                            updated_at_ms=now_ms,
+                        )
+                    )
+
+        stored = await refresher.store_linked_account(
+            ring_account_id=ring_account_id,
+            home_id=home_id,
+            org_id=org_id,
+            token_response=token_resp,
+            linking_mode="ring_initiated",
+        )
+
+        synced: list[dict[str, Any]] = []
+        try:
+            synced = await _sync_account_devices(ring_account_id)
+        except Exception as exc:
+            logger.warning(
+                "ring_oneway_initial_device_sync_deferred",
+                ring_account_id=ring_account_id,
+                error=str(exc),
+            )
+
+        logger.info(
+            "ring_oneway_token_exchanged",
+            ring_account_id=stored.ring_account_id,
+            home_id=stored.home_id,
+            token_version=stored.token_version,
+            cameras_synced=len(synced),
+        )
+        return {
+            "status": "ok",
+            "mode": "ring_initiated",
+            "ring_account_id": stored.ring_account_id,
+            "home_id": stored.home_id,
+            "token_version": stored.token_version,
+            "cameras_synced": len(synced),
+        }
+
+    async def _resolve_ring_link_account(nonce: str, time: str) -> RingAccountRow:
+        await _ensure_schema()
+        if not hmac_secret:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Webhook HMAC secret not configured",
+            )
+
+        async with active_db.session() as session:
+            active_accounts = list(
+                (
+                    await session.execute(
+                        select(RingAccountRow)
+                        .where(RingAccountRow.auth_status == "ACTIVE")
+                        .order_by(RingAccountRow.updated_at_ms.desc())
+                    )
+                ).scalars()
+            )
+
+        strategy = RingInitiatedLinkingStrategy()
+        matched_account_id = strategy.match_account_id(
+            nonce=nonce,
+            time_str=time,
+            candidate_account_ids=[a.ring_account_id for a in active_accounts],
+            hmac_secret=hmac_secret,
+            now_ms=active_clock.now_ms(),
+        )
+        if matched_account_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or expired Ring link nonce",
+            )
+        return next(a for a in active_accounts if a.ring_account_id == matched_account_id)
+
+    async def _complete_ring_integration_and_sync(
+        acct: RingAccountRow,
+        nonce: str,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        tok = await refresher.read_access_token(acct.ring_account_id)
+        try:
+            integration_status = await active_ring_client.complete_app_integration(
+                tok.access_token,
+                account_identifier=acct.home_id,
+                nonce=nonce,
+            )
+        except RingUnauthorizedError:
+            recovery = await refresher.recover_after_401(
+                acct.ring_account_id, failed_token_version=tok.token_version
+            )
+            if (
+                recovery.status not in (RefreshStatus.ROTATED, RefreshStatus.ALREADY_ROTATED)
+                or not recovery.access_token
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail=f"Ring account requires re-authentication ({recovery.status.value})",
+                ) from None
+            try:
+                integration_status = await active_ring_client.complete_app_integration(
+                    recovery.access_token,
+                    account_identifier=acct.home_id,
+                    nonce=nonce,
+                )
+            except RingAuthError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Ring app-integration activation failed",
+                ) from exc
+        except RingAuthError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Ring app-integration activation failed",
+            ) from exc
+
+        synced = await _sync_account_devices(acct.ring_account_id)
+        completed_ring_accounts.add(acct.ring_account_id)
+        logger.info(
+            "ring_app_integration_completed",
+            ring_account_id=acct.ring_account_id,
+            home_id=acct.home_id,
+            integration_status=integration_status,
+            cameras_synced=len(synced),
+        )
+        return integration_status, synced
+
+    @app.get("/auth/ring/link")
+    async def ring_oneway_account_link(
+        request: Request,
+        nonce: str = Query(..., min_length=1),
+        time: str = Query(..., min_length=1),
+        response_format: str | None = Query(default=None, alias="format"),
+    ) -> Response:
+        """Ring-Driven Account Link URL: read-only HMAC nonce verification + activation view."""
+        matched_acct = await _resolve_ring_link_account(nonce=nonce, time=time)
+        async with active_db.session() as session:
+            cameras = list(
+                (
+                    await session.execute(
+                        select(CameraRow)
+                        .where(CameraRow.ring_account_id == matched_acct.ring_account_id)
+                        .order_by(CameraRow.room_name.asc())
+                    )
+                ).scalars()
+            )
+        already_completed = matched_acct.ring_account_id in completed_ring_accounts or (
+            len(cameras) > 0
+        )
+
+        accept = request.headers.get("accept", "").lower()
+        wants_json = response_format == "json" or (
+            "application/json" in accept and "text/html" not in accept
+        )
+        if wants_json:
+            return JSONResponse(
+                content={
+                    "status": "completed" if already_completed else "linked",
+                    "mode": "ring_initiated",
+                    "ring_account_id": matched_acct.ring_account_id,
+                    "home_id": matched_acct.home_id,
+                    "camera_count": len(cameras),
+                    "cameras": [
+                        {
+                            "camera_id": c.camera_id,
+                            "room_name": c.room_name,
+                            "power_source": c.power_source,
+                            "online_status": c.online_status,
+                        }
+                        for c in cameras
+                    ],
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+
+        home_url = f"{api_base.rstrip('/')}/auth/ring/home"
+        html_doc = _render_ring_link_html(
+            home_id=matched_acct.home_id,
+            camera_names=[c.room_name for c in cameras],
+            home_url=home_url,
+            nonce="" if already_completed else nonce,
+            time_str="" if already_completed else time,
+            completed=already_completed,
+        )
+        return HTMLResponse(content=html_doc, headers={"Cache-Control": "no-store"})
+
+    @app.post("/auth/ring/link/complete")
+    async def ring_oneway_account_link_complete(request: Request) -> Response:
+        """Complete Ring two-step app-integrations activation (POST -> PATCH completed) and sync cameras."""
+        raw_body = await request.body()
+        content_type = request.headers.get("content-type", "").lower()
+        nonce = ""
+        time_str = ""
+        is_json_body = "application/json" in content_type
+        if is_json_body:
+            try:
+                parsed_json = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid JSON payload",
+                ) from exc
+            if isinstance(parsed_json, dict):
+                nonce = str(parsed_json.get("nonce") or "").strip()
+                time_str = str(parsed_json.get("time") or "").strip()
+        else:
+            parsed_form = parse_qs(raw_body.decode("utf-8", errors="ignore"))
+            nonce = str((parsed_form.get("nonce") or [""])[0]).strip()
+            time_str = str((parsed_form.get("time") or [""])[0]).strip()
+
+        if not nonce or not time_str:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Missing nonce or time",
+            )
+
+        matched_acct = await _resolve_ring_link_account(nonce=nonce, time=time_str)
+        async with active_db.session() as session:
+            existing_cam_count = len(
+                (
+                    await session.execute(
+                        select(CameraRow.camera_id).where(
+                            CameraRow.ring_account_id == matched_acct.ring_account_id
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        if matched_acct.ring_account_id in completed_ring_accounts or existing_cam_count > 0:
+            synced = await _sync_account_devices(matched_acct.ring_account_id)
+            completed_ring_accounts.add(matched_acct.ring_account_id)
+            integration_status = "completed"
+        else:
+            integration_status, synced = await _complete_ring_integration_and_sync(
+                matched_acct, nonce=nonce
+            )
+
+        accept = request.headers.get("accept", "").lower()
+        wants_json = is_json_body or ("application/json" in accept and "text/html" not in accept)
+        if wants_json:
+            return JSONResponse(
+                content={
+                    "status": integration_status,
+                    "mode": "ring_initiated",
+                    "ring_account_id": matched_acct.ring_account_id,
+                    "home_id": matched_acct.home_id,
+                    "camera_count": len(synced),
+                    "cameras": synced,
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+
+        home_url = f"{api_base.rstrip('/')}/auth/ring/home"
+        html_doc = _render_ring_link_html(
+            home_id=matched_acct.home_id,
+            camera_names=[str(c.get("name") or c.get("device_id") or "") for c in synced],
+            home_url=home_url,
+            completed=True,
+        )
+        return HTMLResponse(content=html_doc, headers={"Cache-Control": "no-store"})
+
+    @app.get("/auth/ring/home", response_class=HTMLResponse)
+    async def ring_app_homepage() -> HTMLResponse:
+        """Ring App Homepage URL: public video-only status and connection info page."""
+        return HTMLResponse(
+            content=_render_ring_home_html(web_base=web_base),
+            headers={"Cache-Control": "no-store"},
+        )
 
     async def _sync_account_devices(ring_account_id: str) -> list[dict[str, Any]]:
         await _ensure_schema()

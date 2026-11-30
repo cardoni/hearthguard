@@ -6,11 +6,14 @@ import base64
 import hashlib
 import hmac
 import secrets
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
 from urllib.parse import urlencode
 
 from pydantic import BaseModel, Field
+
+DEFAULT_RING_NONCE_MAX_SKEW_SEC: float = 600.0
 
 
 class RingAuthError(RuntimeError):
@@ -96,6 +99,60 @@ def verify_ring_nonce_signature(nonce: str, provided_sig: str | None, hmac_secre
     return hmac.compare_digest(provided_sig.strip(), expected)
 
 
+def parse_ring_link_timestamp_ms(time_str: str) -> int | None:
+    """Parse Ring Account Link `time` query parameter to epoch milliseconds.
+
+    Official Ring Appstore docs pass Unix epoch milliseconds (e.g. `1771130906289`);
+    10-digit Unix epoch seconds are normalized defensively.
+    """
+    raw = time_str.strip()
+    if not raw or not raw.isdigit():
+        return None
+    value = int(raw)
+    if value <= 0:
+        return None
+    if value < 100_000_000_000:
+        return value * 1000
+    return value
+
+
+def compute_ring_account_link_nonce(
+    time_str: str,
+    ring_account_id: str,
+    hmac_secret: str,
+) -> str:
+    """Compute Ring one-way Account Link HMAC-SHA256 nonce (URL-safe Base64 without `=` padding).
+
+    TODO(verify): Confirm exact `{time}:{account_id}` ordering on the first live staging link
+    from the Ring mobile app.
+    """
+    message = f"{time_str.strip()}:{ring_account_id}".encode()
+    digest = hmac.new(hmac_secret.encode("utf-8"), message, hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def verify_ring_account_link_nonce(
+    *,
+    nonce: str,
+    time_str: str,
+    ring_account_id: str,
+    hmac_secret: str,
+    now_ms: int,
+    max_skew_sec: float = DEFAULT_RING_NONCE_MAX_SKEW_SEC,
+) -> bool:
+    """Verify Ring Account Link `nonce` and `time` within the 600s freshness window."""
+    if not nonce or not time_str or not ring_account_id or not hmac_secret:
+        return False
+    ts_ms = parse_ring_link_timestamp_ms(time_str)
+    if ts_ms is None:
+        return False
+    max_skew_ms = max(0, round(max_skew_sec * 1000))
+    if abs(now_ms - ts_ms) > max_skew_ms:
+        return False
+    expected = compute_ring_account_link_nonce(time_str, ring_account_id, hmac_secret)
+    return hmac.compare_digest(nonce.strip(), expected)
+
+
 class RingAuthConfig(BaseModel):
     """Ring OAuth configuration; scopes are strictly externalized until Phase 1 verification."""
 
@@ -142,15 +199,49 @@ class PartnerInitiatedPkceStrategy:
 
 
 class RingInitiatedLinkingStrategy:
-    """Ring-initiated / passwordless Appstore linking (Ring billing compatible)."""
+    """Ring-initiated / passwordless one-way Appstore linking (Ring Private & Public Apps)."""
 
     @property
     def mode_name(self) -> str:
         return "ring_initiated"
 
     def build_authorize_url(self, config: RingAuthConfig, pkce: PkcePair) -> str:
-        # TODO(verify): Confirm Ring-initiated account link entrypoint URL from watchtower sample.
-        raise NotImplementedError(
-            "Ring-initiated linking flow is wired after verifying "
-            "AmazonAppDev/ring-appstore-watchtower-sample and Portal settings."
+        del config, pkce
+        raise RingAuthError(
+            "Ring-initiated one-way linking starts inside the Ring app; Ring calls "
+            "POST /auth/ring/token (Token Exchange URL) and redirects users to "
+            "GET /auth/ring/link (Account Link URL)."
         )
+
+    def match_account_id(
+        self,
+        *,
+        nonce: str,
+        time_str: str,
+        candidate_account_ids: Sequence[str],
+        hmac_secret: str,
+        now_ms: int,
+        max_skew_sec: float = DEFAULT_RING_NONCE_MAX_SKEW_SEC,
+    ) -> str | None:
+        """Match a Ring Account Link `nonce`+`time` against candidate Ring Account IDs.
+
+        Scans all candidates without early return to avoid timing side-channels.
+        """
+        if not nonce or not time_str or not hmac_secret or not candidate_account_ids:
+            return None
+        ts_ms = parse_ring_link_timestamp_ms(time_str)
+        if ts_ms is None:
+            return None
+        max_skew_ms = max(0, round(max_skew_sec * 1000))
+        if abs(now_ms - ts_ms) > max_skew_ms:
+            return None
+
+        provided = nonce.strip()
+        matched: str | None = None
+        for account_id in candidate_account_ids:
+            if not account_id:
+                continue
+            expected = compute_ring_account_link_nonce(time_str, account_id, hmac_secret)
+            if hmac.compare_digest(provided, expected) and matched is None:
+                matched = account_id
+        return matched

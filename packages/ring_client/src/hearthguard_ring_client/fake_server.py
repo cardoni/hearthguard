@@ -44,6 +44,9 @@ class _AccountAuthState:
     access_expires_at_ms: int
     spent_refresh_tokens: set[str] = field(default_factory=set)
     revoked: bool = False
+    integration_status: str = "completed"
+    claimed_account_identifier: str | None = None
+    claimed_nonce: str | None = None
 
 
 class FakeRingPartnerServer:
@@ -54,6 +57,9 @@ class FakeRingPartnerServer:
         self.access_ttl_sec = access_ttl_sec
         self.accounts: dict[str, _AccountAuthState] = {}
         self.valid_auth_codes: dict[str, str] = {"staging_code_ok": "ring_acct_demo_01"}
+        self.valid_ring_initiated_codes: dict[str, str] = {
+            "ring_oneway_code_ok": "ring_acct_oneway_01"
+        }
         self.reuse_violations: int = 0
         self.refresh_calls: int = 0
         self.inject_429_remaining: int = 0
@@ -105,7 +111,66 @@ class FakeRingPartnerServer:
         if acct is None:
             return httpx.Response(401, json={"error": "invalid_token"})
 
+        if path == "/v1/users/me" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "type": "users",
+                        "id": acct.ring_account_id,
+                        "attributes": {},
+                    }
+                },
+            )
+
+        if path == "/v1/accounts/me/app-integrations":
+            try:
+                body = json.loads(request.content.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return httpx.Response(400, json={"error": "invalid_json"})
+            if not isinstance(body, dict):
+                return httpx.Response(400, json={"error": "invalid_body"})
+            if request.method == "POST":
+                acct_ident = str(body.get("account_identifier") or "").strip()
+                nonce_val = str(body.get("nonce") or "").strip()
+                if not acct_ident or not nonce_val:
+                    return httpx.Response(400, json={"error": "missing_required_fields"})
+                if acct.integration_status in ("awaiting", "completed"):
+                    return httpx.Response(409, json={"error": "already_initialized"})
+                acct.claimed_account_identifier = acct_ident
+                acct.claimed_nonce = nonce_val
+                acct.integration_status = "awaiting"
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "type": "app_integrations",
+                            "id": acct.ring_account_id,
+                            "attributes": {"status": "awaiting"},
+                        }
+                    },
+                )
+            if request.method == "PATCH":
+                desired = str(body.get("status") or "").strip().lower()
+                if desired != "completed":
+                    return httpx.Response(400, json={"error": "invalid_status"})
+                if acct.integration_status == "pending":
+                    return httpx.Response(409, json={"error": "not_initialized"})
+                acct.integration_status = "completed"
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "type": "app_integrations",
+                            "id": acct.ring_account_id,
+                            "attributes": {"status": "completed"},
+                        }
+                    },
+                )
+
         if path == "/v1/devices" and request.method == "GET":
+            if acct.integration_status == "pending":
+                return httpx.Response(200, json={"data": [], "included": []})
             return httpx.Response(200, json=self._devices_payload())
 
         if path.startswith("/v1/history/devices/") and path.endswith("/events"):
@@ -153,6 +218,27 @@ class FakeRingPartnerServer:
 
         if grant_type == "authorization_code":
             code = form.get("code", "")
+            if code in self.valid_ring_initiated_codes:
+                if not form.get("client_id") or not form.get("client_secret"):
+                    return httpx.Response(401, json={"error": "invalid_client"})
+                oneway_acct_id = self.valid_ring_initiated_codes.pop(code)
+                prev_status = (
+                    self.accounts[oneway_acct_id].integration_status
+                    if oneway_acct_id in self.accounts
+                    else "pending"
+                )
+                access, refresh = self.seed_account(oneway_acct_id)
+                self.accounts[oneway_acct_id].integration_status = prev_status
+                return httpx.Response(
+                    200,
+                    json={
+                        "access_token": access,
+                        "refresh_token": refresh,
+                        "expires_in": self.access_ttl_sec,
+                        "token_type": "Bearer",
+                        "scope": "devices:read events:read media:read",
+                    },
+                )
             acct_id = self.valid_auth_codes.get(code)
             if acct_id is None or not form.get("code_verifier"):
                 return httpx.Response(400, json={"error": "invalid_grant"})
