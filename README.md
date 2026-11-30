@@ -16,7 +16,7 @@
 ## Cloud-First Workflow (Minimal Local CPU)
 
 - **Cloud CI & Evals:** Push to GitHub to run `ruff`, `mypy --strict`, `pytest`, `make eval`, and Docker container builds on GitHub Actions Linux runners (`.github/workflows/ci.yml`).
-- **Cloud Runtime Workers (Fly.io):** Deploy stateless/stateful containers using Fly's remote Docker builders (no local Docker builds required):
+- **Cloud Runtime Workers (Fly.io):** Deploy manually using Fly's remote Docker builders (no local Docker builds required), or push to `main` to trigger automatic path-aware deploys via [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) once `FLY_API_TOKEN` (and optional `NEXT_PUBLIC_APP_URL` / `NEXT_PUBLIC_API_BASE_URL` repo variables) are configured in GitHub Actions:
   ```bash
   make fly-deploy-backend
   make fly-deploy-vision
