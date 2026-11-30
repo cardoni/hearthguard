@@ -5,11 +5,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy
 
-COPY --from=ghcr.io/astral-sh/uv:0.6 /uv /bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13 /uv /bin/uv
 
 WORKDIR /app
 
-COPY pyproject.toml ./
+COPY README.md pyproject.toml uv.lock ./
 COPY packages/core/pyproject.toml packages/core/pyproject.toml
 COPY packages/ring_client/pyproject.toml packages/ring_client/pyproject.toml
 COPY apps/vision/pyproject.toml apps/vision/pyproject.toml
@@ -19,7 +19,7 @@ COPY packages ./packages
 COPY apps/backend ./apps/backend
 COPY apps/vision/src ./apps/vision/src
 
-RUN uv sync --no-dev --python 3.12
+RUN uv sync --frozen --no-dev --python 3.12
 
 RUN useradd --create-home --shell /bin/bash hearthguard
 USER hearthguard
