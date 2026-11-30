@@ -33,3 +33,11 @@ make eval       # Generates eval/reports/eval_report.md and eval_report.json
 - [ADR-003](docs/adr/ADR-003-rtsps-pyav-primary.md): `RTSPS` via `PyAV` Primary, `WHEP` via `aiortc` Fallback (Video-Only)
 - [ADR-004](docs/adr/ADR-004-dual-mode-auth-billing.md): Dual-Mode OAuth Linking, Advisory-Locked Token Rotation & Billing Strategy
 - [ADR-005](docs/adr/ADR-005-vendor-agnostic-edge-boundary.md): Vendor-Agnostic & Edge-Ready `TelemetryEvent` Boundary
+
+## License
+
+HearthGuard is licensed under the **Functional Source License, Version 1.1, MIT Future License (`FSL-1.1-MIT`)** — see [LICENSE](LICENSE).
+
+- Free to inspect, self-host internally, learn from, and modify for any non-competing purpose.
+- Commercial competing products or services are prohibited without a separate commercial license.
+- Each released version automatically converts to the standard **MIT License** two years after its release date.
