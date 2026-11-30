@@ -1,7 +1,26 @@
-"""HearthGuard core contracts: schemas, deterministic clocks, config, and privacy helpers."""
+"""HearthGuard core contracts: schemas, deterministic clocks, config, crypto, DB, and privacy."""
 
 from hearthguard_core.clock import Clock, SimulatedClock, SystemClock
 from hearthguard_core.config import CameraConfig, DetectionThresholds, HomeConfig
+from hearthguard_core.crypto import (
+    EncryptedBlob,
+    TokenCipher,
+    TokenCryptoError,
+    generate_encryption_key_b64,
+)
+from hearthguard_core.db import (
+    VISION_NOTIFY_CHANNEL,
+    Base,
+    CameraRow,
+    DatabaseManager,
+    DurableJobQueue,
+    HomeRow,
+    RingAccountRow,
+    TelemetryEventRow,
+    VisionJobRow,
+    WebhookDedupeRow,
+    normalize_async_database_url,
+)
 from hearthguard_core.privacy import blur_faces_in_frame, encode_blurred_jpeg_b64
 from hearthguard_core.schemas import (
     COCO_KEYPOINT_NAMES,
@@ -26,29 +45,44 @@ from hearthguard_core.schemas import (
 
 __all__ = [
     "COCO_KEYPOINT_NAMES",
+    "VISION_NOTIFY_CHANNEL",
+    "Base",
     "BoundingBox",
     "CameraConfig",
     "CameraProvider",
+    "CameraRow",
     "CameraState",
     "Clock",
+    "DatabaseManager",
     "DetectionThresholds",
     "DownTier",
+    "DurableJobQueue",
+    "EncryptedBlob",
     "FrameMetadata",
     "HomeConfig",
     "HomeOccupancyState",
+    "HomeRow",
     "Keypoint",
     "MotionTriggerEvent",
     "ObjectDetection",
     "Point2D",
     "Pose17",
     "PowerSource",
+    "RingAccountRow",
     "SimulatedClock",
     "SystemClock",
     "TelemetryEvent",
+    "TelemetryEventRow",
     "TelemetryEventType",
+    "TokenCipher",
+    "TokenCryptoError",
     "TrackedPerson",
+    "VisionJobRow",
+    "WebhookDedupeRow",
     "ZonePolygon",
     "ZoneType",
     "blur_faces_in_frame",
     "encode_blurred_jpeg_b64",
+    "generate_encryption_key_b64",
+    "normalize_async_database_url",
 ]

@@ -1,4 +1,4 @@
-"""Ring OAuth 2.0 dual-mode linking (ADR-004), PKCE S256, and webhook HMAC-SHA256 verification."""
+"""Ring OAuth 2.0 dual-mode linking (ADR-004), PKCE S256, nonce signing, and webhook HMAC verification."""
 
 from __future__ import annotations
 
@@ -13,6 +13,18 @@ from urllib.parse import urlencode
 from pydantic import BaseModel, Field
 
 
+class RingAuthError(RuntimeError):
+    """Base error for Ring OAuth and token lifecycle failures."""
+
+
+class RingUnauthorizedError(RingAuthError):
+    """Raised when api.amazonvision.com returns HTTP 401."""
+
+
+class RingRefreshGrantRevokedError(RingAuthError):
+    """Raised when oauth.ring.com returns `invalid_grant` (spent/revoked refresh token)."""
+
+
 @dataclass(frozen=True)
 class PkcePair:
     """RFC 7636 PKCE S256 verifier, challenge, and unpredictable CSRF state."""
@@ -20,6 +32,21 @@ class PkcePair:
     code_verifier: str
     code_challenge: str
     state: str
+
+
+class OAuthTokenResponse(BaseModel):
+    """Normalized OAuth 2.0 token response from https://oauth.ring.com/oauth/token."""
+
+    access_token: str
+    refresh_token: str
+    expires_in: int = Field(default=14400, gt=0)
+    token_type: str = "Bearer"
+    scope: str = ""
+    # Stable user identity key (Ring Account ID — never email/name)
+    ring_account_id: str | None = None
+
+    def scope_list(self) -> list[str]:
+        return [s for s in self.scope.split() if s]
 
 
 def generate_pkce_pair() -> PkcePair:
@@ -49,6 +76,24 @@ def verify_ring_webhook_signature(
         hashlib.sha256,
     ).hexdigest()
     return hmac.compare_digest(provided_hex, expected_hex)
+
+
+def compute_ring_nonce_signature(nonce: str, hmac_secret: str) -> str:
+    """Compute Ring HMAC-SHA256 nonce signature as URL-safe Base64 without padding (§3)."""
+    digest = hmac.new(
+        hmac_secret.encode("utf-8"),
+        nonce.encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def verify_ring_nonce_signature(nonce: str, provided_sig: str | None, hmac_secret: str) -> bool:
+    """Constant-time verification of a Ring HMAC nonce signature."""
+    if not nonce or not provided_sig or not hmac_secret:
+        return False
+    expected = compute_ring_nonce_signature(nonce, hmac_secret)
+    return hmac.compare_digest(provided_sig.strip(), expected)
 
 
 class RingAuthConfig(BaseModel):
@@ -106,6 +151,6 @@ class RingInitiatedLinkingStrategy:
     def build_authorize_url(self, config: RingAuthConfig, pkce: PkcePair) -> str:
         # TODO(verify): Confirm Ring-initiated account link entrypoint URL from watchtower sample.
         raise NotImplementedError(
-            "Ring-initiated linking flow is wired in Phase 1 after inspecting "
-            "ring-appstore-watchtower-sample and Ring Developer Portal settings."
+            "Ring-initiated linking flow is wired after verifying "
+            "AmazonAppDev/ring-appstore-watchtower-sample and Portal settings."
         )

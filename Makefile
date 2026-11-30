@@ -1,4 +1,4 @@
-.PHONY: sync lint format typecheck test eval ci fetch-models fly-deploy-backend fly-deploy-vision
+.PHONY: sync lint format typecheck test eval ci fetch-models migrate fly-deploy-backend fly-deploy-vision
 
 UV ?= uv
 
@@ -27,8 +27,11 @@ ci: lint typecheck test eval
 fetch-models:
 	$(UV) run python scripts/fetch_models.py --out-dir models
 
+migrate:
+	$(UV) run alembic upgrade head
+
 fly-deploy-backend:
-	flyctl deploy --remote-only --config infra/fly.backend.toml --dockerfile infra/Dockerfile.backend
+	flyctl deploy . --remote-only --depot=false --ha=false --config infra/fly.backend.toml --dockerfile infra/Dockerfile.backend
 
 fly-deploy-vision:
-	flyctl deploy --remote-only --config infra/fly.vision.toml --dockerfile infra/Dockerfile.vision
+	flyctl deploy . --remote-only --depot=false --ha=false --config infra/fly.vision.toml --dockerfile infra/Dockerfile.vision

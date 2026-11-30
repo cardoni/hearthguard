@@ -1,4 +1,4 @@
-"""HearthGuard vision package: ONNX inference, tracking, geometry, and monitoring state machines."""
+"""HearthGuard vision package: ONNX inference, tracking, geometry, overlays, and workers."""
 
 from hearthguard_vision.features import PostureFeatureExtractor, PostureFeatures
 from hearthguard_vision.geometry import (
@@ -8,6 +8,7 @@ from hearthguard_vision.geometry import (
     point_in_polygon,
 )
 from hearthguard_vision.home_coordinator import CaregiverVisitRecord, HomeOccupancyCoordinator
+from hearthguard_vision.overlay import encode_overlay_jpeg, render_pose_overlay_bgr
 from hearthguard_vision.pipeline import CameraPipelineResult, VisionPipeline
 from hearthguard_vision.state_machine import CameraStateMachine
 from hearthguard_vision.tracker import (
@@ -16,6 +17,7 @@ from hearthguard_vision.tracker import (
     SpatialFloorClusterTracker,
     StaticFalsePositiveFilter,
 )
+from hearthguard_vision.worker import ProcessedJobSummary, VisionQueueWorker
 
 __all__ = [
     "CameraPipelineResult",
@@ -26,11 +28,15 @@ __all__ = [
     "HomeOccupancyCoordinator",
     "PostureFeatureExtractor",
     "PostureFeatures",
+    "ProcessedJobSummary",
     "SpatialFloorCluster",
     "SpatialFloorClusterTracker",
     "StaticFalsePositiveFilter",
     "VisionPipeline",
+    "VisionQueueWorker",
     "ZoneAssessment",
     "ZoneClassifier",
+    "encode_overlay_jpeg",
     "point_in_polygon",
+    "render_pose_overlay_bgr",
 ]

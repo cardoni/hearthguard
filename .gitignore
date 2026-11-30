@@ -7,10 +7,16 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# Local secrets & env
+# Local secrets, env, and local databases (NEVER commit to public repo!)
 .env
 .env.*
 !.env.example
+*.db
+*.sqlite
+*.sqlite3
+
+# Staging probe reports & real Ring device outputs (may contain real device IDs)
+docs/RING_PROBE_RESULTS*.md
 
 # Models & local video fixtures (never commit private camera clips or large weights)
 models/*.onnx

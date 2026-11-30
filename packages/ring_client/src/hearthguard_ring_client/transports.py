@@ -1,0 +1,374 @@
+"""Video-only live stream transports (PyAV RTSPS primary + WHEP fallback), snapshot provider, and history poller.
+
+Strict compliance with ADR-003 & CA Penal Code §632:
+- PyAV passes `allowed_media_types="video"` to FFmpeg's C demuxer so audio streams are never opened.
+- WHEP SDP offers omit/reject any `m=audio` line (`assert_sdp_video_only`).
+- PowerAwareSnapshotProvider detects stale cloud thumbnails via SHA-256 comparison and falls back
+  to a 1-keyframe RTSPS micro-probe ONLY on wired cameras (never draining battery cams).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field
+from typing import Any, Literal
+from urllib.parse import urlencode, urlsplit, urlunsplit
+
+import av
+import cv2
+import numpy as np
+import structlog
+
+from hearthguard_core.schemas import (
+    CameraProvider,
+    FrameMetadata,
+    MotionTriggerEvent,
+    PowerSource,
+)
+from hearthguard_ring_client.replay_source import detect_ir_night_mode
+from hearthguard_ring_client.ring_partner import (
+    RingPartnerClient,
+    RtspsAuthStrategy,
+    assert_sdp_video_only,
+)
+from hearthguard_ring_client.source import SnapshotResult, VideoFrame
+
+logger = structlog.get_logger(__name__)
+
+
+def build_rtsps_open_spec(
+    base_url: str,
+    *,
+    access_token: str,
+    strategy: RtspsAuthStrategy,
+    socket_timeout_us: int = 8_000_000,
+) -> tuple[str, dict[str, str]]:
+    """Construct RTSPS URL + FFmpeg PyAV options for the selected auth strategy.
+
+    Enforces TCP interleaved transport, socket watchdogs, and `allowed_media_types="video"`.
+    """
+    options: dict[str, str] = {
+        "rtsp_transport": "tcp",
+        "stimeout": str(socket_timeout_us),
+        "rw_timeout": str(socket_timeout_us),
+        # Hard CA Penal Code §632 enforcement at FFmpeg C demuxer level (zero audio decode)
+        "allowed_media_types": "video",
+    }
+
+    if strategy == RtspsAuthStrategy.BEARER_HEADER:
+        options["headers"] = f"Authorization: Bearer {access_token}\r\n"
+        return base_url, options
+
+    if strategy == RtspsAuthStrategy.QUERY_TOKEN:
+        parts = urlsplit(base_url)
+        query = (
+            f"{parts.query}&{urlencode({'access_token': access_token})}"
+            if parts.query
+            else urlencode({"access_token": access_token})
+        )
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment)), options
+
+    # RtspsAuthStrategy.BASIC_AUTH (token as bearer username or password — TODO(verify))
+    parts = urlsplit(base_url)
+    netloc = f"oauth:{access_token}@{parts.netloc}"
+    return urlunsplit(
+        (
+            parts.scheme,
+            parts.netloc if "@" in parts.netloc else netloc,
+            parts.path,
+            parts.query,
+            parts.fragment,
+        )
+    ), options
+
+
+def build_video_only_whep_sdp_offer() -> str:
+    """Minimal RFC 8829 video-only recvonly SDP offer template (strictly zero m=audio)."""
+    sdp = "\r\n".join(
+        [
+            "v=0",
+            "o=- 0 2 IN IP4 127.0.0.1",
+            "s=HearthGuard-VideoOnly",
+            "t=0 0",
+            "m=video 9 UDP/TLS/RTP/SAVPF 96",
+            "c=IN IP4 0.0.0.0",
+            "a=recvonly",
+            "a=rtpmap:96 H264/90000",
+            "",
+        ]
+    )
+    assert_sdp_video_only(sdp)
+    return sdp
+
+
+class PyAvRtspsTransport:
+    """Video-only PyAV RTSPS live reader with C-level frame decimation and 1-keyframe micro-probe."""
+
+    def __init__(
+        self,
+        *,
+        camera_id: str,
+        home_id: str,
+        org_id: str = "family_default",
+        auth_strategy: RtspsAuthStrategy = RtspsAuthStrategy.BEARER_HEADER,
+        socket_timeout_sec: float = 8.0,
+        max_reconnects: int = 3,
+    ) -> None:
+        self._camera_id = camera_id
+        self._home_id = home_id
+        self._org_id = org_id
+        self._auth_strategy = auth_strategy
+        self._socket_timeout_us = int(socket_timeout_sec * 1_000_000)
+        self._max_reconnects = max_reconnects
+
+    def grab_single_keyframe_sync(
+        self,
+        rtsps_url: str,
+        access_token: str,
+        timestamp_ms: int,
+    ) -> VideoFrame | None:
+        """Open RTSPS, decode exactly 1 IDR video keyframe (`skip_frame=NONKEY`), and close."""
+        url, options = build_rtsps_open_spec(
+            rtsps_url,
+            access_token=access_token,
+            strategy=self._auth_strategy,
+            socket_timeout_us=self._socket_timeout_us,
+        )
+        with av.open(url, mode="r", options=options) as container:
+            if not container.streams.video:
+                return None
+            vstream = container.streams.video[0]
+            vstream.codec_context.skip_frame = "NONKEY"
+            for frame in container.decode(vstream):
+                bgr = np.asarray(frame.to_ndarray(format="bgr24"), dtype=np.uint8)
+                h, w = bgr.shape[:2]
+                return VideoFrame(
+                    image_bgr=bgr,
+                    metadata=FrameMetadata(
+                        camera_id=self._camera_id,
+                        home_id=self._home_id,
+                        org_id=self._org_id,
+                        timestamp_ms=timestamp_ms,
+                        width=w,
+                        height=h,
+                        frame_index=0,
+                        is_ir_night=detect_ir_night_mode(bgr),
+                        provider=CameraProvider.RING_PARTNER,
+                        has_audio=False,
+                    ),
+                )
+        return None
+
+    async def grab_single_keyframe(
+        self,
+        rtsps_url: str,
+        access_token: str,
+        timestamp_ms: int,
+    ) -> VideoFrame | None:
+        """Run blocking PyAV C network I/O on a worker thread so asyncio never stalls."""
+        return await asyncio.to_thread(
+            self.grab_single_keyframe_sync,
+            rtsps_url,
+            access_token,
+            timestamp_ms,
+        )
+
+    def stream_frames_sync(
+        self,
+        rtsps_url: str,
+        access_token: str,
+        *,
+        target_fps: float = 5.0,
+        max_frames: int | None = None,
+        decimation: Literal["NONREF", "NONKEY", "DEFAULT"] = "NONREF",
+        clock_ms_fn: Callable[[], int] | None = None,
+    ) -> list[VideoFrame]:
+        """Synchronous bounded frame reader (executed in thread pool by async worker)."""
+        url, options = build_rtsps_open_spec(
+            rtsps_url,
+            access_token=access_token,
+            strategy=self._auth_strategy,
+            socket_timeout_us=self._socket_timeout_us,
+        )
+        min_interval_ms = round(1000.0 / max(target_fps, 0.2))
+        frames: list[VideoFrame] = []
+        last_emit_ms = -1
+
+        with av.open(url, mode="r", options=options) as container:
+            if not container.streams.video:
+                return frames
+            vstream = container.streams.video[0]
+            if decimation != "DEFAULT":
+                vstream.codec_context.skip_frame = decimation
+            time_base = float(vstream.time_base) if vstream.time_base else 1.0 / 30.0
+
+            for idx, frame in enumerate(container.decode(vstream)):
+                ts_ms = (
+                    clock_ms_fn()
+                    if clock_ms_fn is not None
+                    else (
+                        round(frame.pts * time_base * 1000) if frame.pts is not None else idx * 200
+                    )
+                )
+                if last_emit_ms >= 0 and (ts_ms - last_emit_ms) < min_interval_ms:
+                    continue
+                bgr = np.asarray(frame.to_ndarray(format="bgr24"), dtype=np.uint8)
+                h, w = bgr.shape[:2]
+                frames.append(
+                    VideoFrame(
+                        image_bgr=bgr,
+                        metadata=FrameMetadata(
+                            camera_id=self._camera_id,
+                            home_id=self._home_id,
+                            org_id=self._org_id,
+                            timestamp_ms=ts_ms,
+                            width=w,
+                            height=h,
+                            frame_index=len(frames),
+                            is_ir_night=detect_ir_night_mode(bgr),
+                            provider=CameraProvider.RING_PARTNER,
+                            has_audio=False,
+                        ),
+                    )
+                )
+                last_emit_ms = ts_ms
+                if max_frames is not None and len(frames) >= max_frames:
+                    break
+        return frames
+
+
+@dataclass
+class PowerAwareSnapshotProvider:
+    """WATCH-mode snapshot fetcher that detects stale cloud images & guards battery cameras.
+
+    1. Tries `POST /v1/devices/{id}/media/image/download`.
+    2. Compares frame hash against last returned frame to catch stale periodic cloud snapshots.
+    3. If 404 or stale:
+       - On WIRED cameras: falls back to a 1-keyframe RTSPS micro-probe (`<1.5s`).
+       - On BATTERY cameras: refuses aggressive micro-probes to prevent 48h battery drain.
+    """
+
+    ring_client: RingPartnerClient
+    rtsps_probe_fn: Callable[[str, str, int], Any] | None = None
+    _last_hash_by_device: dict[str, str] = field(default_factory=dict)
+
+    async def fetch_watch_snapshot(
+        self,
+        *,
+        access_token: str,
+        device_id: str,
+        home_id: str,
+        power_source: PowerSource,
+        timestamp_ms: int,
+        component_id: str | None = None,
+    ) -> SnapshotResult:
+        raw_img = await self.ring_client.download_snapshot(
+            access_token,
+            device_id,
+            timestamp_ms=timestamp_ms,
+            component_id=component_id,
+        )
+        if raw_img:
+            digest = hashlib.sha256(raw_img).hexdigest()
+            prev_digest = self._last_hash_by_device.get(device_id)
+            if digest != prev_digest:
+                arr = np.frombuffer(raw_img, dtype=np.uint8)
+                bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                if bgr is not None:
+                    self._last_hash_by_device[device_id] = digest
+                    h, w = bgr.shape[:2]
+                    vf = VideoFrame(
+                        image_bgr=np.asarray(bgr, dtype=np.uint8),
+                        metadata=FrameMetadata(
+                            camera_id=device_id,
+                            home_id=home_id,
+                            timestamp_ms=timestamp_ms,
+                            width=w,
+                            height=h,
+                            frame_index=0,
+                            is_ir_night=detect_ir_night_mode(np.asarray(bgr, dtype=np.uint8)),
+                            provider=CameraProvider.RING_PARTNER,
+                            has_audio=False,
+                        ),
+                    )
+                    return SnapshotResult(frame=vf, is_fresh=True, source_kind="image_download")
+
+            logger.info("ring_snapshot_stale_detected", device_id=device_id)
+
+        # Fallback path: 1-keyframe RTSPS micro-probe ONLY for wired cameras
+        if power_source == PowerSource.BATTERY:
+            logger.warning(
+                "battery_camera_watch_micro_probe_skipped",
+                device_id=device_id,
+                reason="avoid_48h_battery_drain",
+            )
+            return SnapshotResult(frame=None, is_fresh=False, source_kind="battery_throttled")
+
+        if self.rtsps_probe_fn is not None:
+            rtsps_url = self.ring_client.build_rtsps_url(device_id, component_id=component_id)
+            probed_frame = await self.rtsps_probe_fn(rtsps_url, access_token, timestamp_ms)
+            if probed_frame is not None:
+                return SnapshotResult(
+                    frame=probed_frame,
+                    is_fresh=True,
+                    source_kind="rtsps_micro_probe",
+                )
+
+        return SnapshotResult(frame=None, is_fresh=False, source_kind="unavailable")
+
+
+class HistoryEventPoller:
+    """Fallback EventIngestSource polling `/v1/history/devices/{id}/events` if staging skips webhooks."""
+
+    def __init__(self, ring_client: RingPartnerClient) -> None:
+        self._client = ring_client
+        self._high_water_ms_by_device: dict[str, int] = {}
+
+    async def poll_human_triggers(
+        self,
+        *,
+        access_token: str,
+        device_id: str,
+        home_id: str,
+        org_id: str = "family_default",
+    ) -> list[MotionTriggerEvent]:
+        since_ms = self._high_water_ms_by_device.get(device_id)
+        events = await self._client.get_history_events(access_token, device_id, since_ms=since_ms)
+        triggers: list[MotionTriggerEvent] = []
+        max_ts = since_ms or 0
+        for ev in events:
+            max_ts = max(max_ts, ev.timestamp_ms)
+            if ev.event_type == "motion_detected" and ev.sub_type == "human":
+                triggers.append(
+                    MotionTriggerEvent(
+                        request_id=f"history:{ev.event_id}",
+                        camera_id=device_id,
+                        home_id=home_id,
+                        org_id=org_id,
+                        timestamp_ms=ev.timestamp_ms,
+                        sub_type="human",
+                        provider=CameraProvider.RING_PARTNER,
+                    )
+                )
+        if max_ts > 0:
+            self._high_water_ms_by_device[device_id] = max_ts
+        return triggers
+
+    async def poll_loop(
+        self,
+        *,
+        access_token_fn: Callable[[], str],
+        device_id: str,
+        home_id: str,
+        interval_sec: float = 5.0,
+    ) -> AsyncIterator[MotionTriggerEvent]:
+        while True:
+            for trig in await self.poll_human_triggers(
+                access_token=access_token_fn(),
+                device_id=device_id,
+                home_id=home_id,
+            ):
+                yield trig
+            await asyncio.sleep(interval_sec)

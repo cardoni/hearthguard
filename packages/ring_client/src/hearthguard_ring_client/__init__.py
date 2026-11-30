@@ -1,20 +1,29 @@
-"""HearthGuard Ring Partner API client, dual-mode OAuth, and universal FrameSource contracts."""
+"""HearthGuard Ring Partner API client, dual-mode OAuth, video-only transports, and FrameSource."""
 
 from hearthguard_ring_client.auth import (
     AuthLinkingStrategy,
+    OAuthTokenResponse,
     PartnerInitiatedPkceStrategy,
     PkcePair,
     RingAuthConfig,
+    RingAuthError,
     RingInitiatedLinkingStrategy,
+    RingRefreshGrantRevokedError,
+    RingUnauthorizedError,
+    compute_ring_nonce_signature,
     generate_pkce_pair,
+    verify_ring_nonce_signature,
     verify_ring_webhook_signature,
 )
 from hearthguard_ring_client.replay_source import ReplayFileFrameSource, detect_ir_night_mode
 from hearthguard_ring_client.ring_partner import (
     DiscoveredCamera,
+    RingHistoryEvent,
     RingPartnerClient,
     RtspsAuthStrategy,
     StreamBudgetManager,
+    WhepSession,
+    assert_sdp_video_only,
 )
 from hearthguard_ring_client.source import (
     CameraSource,
@@ -23,24 +32,45 @@ from hearthguard_ring_client.source import (
     VideoFrame,
     VideoOnlyViolationError,
 )
+from hearthguard_ring_client.transports import (
+    HistoryEventPoller,
+    PowerAwareSnapshotProvider,
+    PyAvRtspsTransport,
+    build_rtsps_open_spec,
+    build_video_only_whep_sdp_offer,
+)
 
 __all__ = [
     "AuthLinkingStrategy",
     "CameraSource",
     "DiscoveredCamera",
     "FrameSource",
+    "HistoryEventPoller",
+    "OAuthTokenResponse",
     "PartnerInitiatedPkceStrategy",
     "PkcePair",
+    "PowerAwareSnapshotProvider",
+    "PyAvRtspsTransport",
     "ReplayFileFrameSource",
     "RingAuthConfig",
+    "RingAuthError",
+    "RingHistoryEvent",
     "RingInitiatedLinkingStrategy",
     "RingPartnerClient",
+    "RingRefreshGrantRevokedError",
+    "RingUnauthorizedError",
     "RtspsAuthStrategy",
     "SnapshotResult",
     "StreamBudgetManager",
     "VideoFrame",
     "VideoOnlyViolationError",
+    "WhepSession",
+    "assert_sdp_video_only",
+    "build_rtsps_open_spec",
+    "build_video_only_whep_sdp_offer",
+    "compute_ring_nonce_signature",
     "detect_ir_night_mode",
     "generate_pkce_pair",
+    "verify_ring_nonce_signature",
     "verify_ring_webhook_signature",
 ]
