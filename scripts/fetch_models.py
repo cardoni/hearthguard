@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import onnxruntime as ort
 
 DISALLOWED_DATASET_TAGS: tuple[str, ...] = (
     "aic",
@@ -57,8 +56,8 @@ APPROVED_MODELS: tuple[ApprovedModelSpec, ...] = (
         name="rtmpose-s-coco-256x192",
         onnx_filename="rtmpose_s_coco_256x192.onnx",
         source_checkpoint_url=(
-            "https://download.openmmlab.com/mmpose/v1/projects/rtmpose/"
-            "rtmpose-s_8xb256-420e_coco-256x192.pth"
+            "https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/"
+            "cspnext-s_udp-coco_pt-in1k_210e-256x192-92dbfc1d_20230123.pth"
         ),
         license_code="Apache-2.0",
         dataset="MS COCO 2017 (CC-BY-4.0)",
@@ -87,6 +86,8 @@ def sha256_file(path: Path) -> str:
 
 def inspect_local_onnx_artifacts(models_dir: Path) -> dict[str, Any]:
     """Check whether approved COCO-only ONNX files exist locally and compute SHA-256 checksums."""
+    import onnxruntime as ort
+
     artifacts: list[dict[str, Any]] = []
     all_present = True
     for spec in APPROVED_MODELS:

@@ -14,7 +14,9 @@ Implements Phases 1 & 2 (ADR-001, ADR-004, ADR-005):
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
 import hashlib
 import hmac
 import html
@@ -23,7 +25,7 @@ import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qs
 from uuid import uuid4
 
@@ -32,7 +34,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Res
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select, text
+from sqlalchemy import delete, func, select, text
 
 from hearthguard_backend.ack_tokens import AckTokenError, AckTokenSigner
 from hearthguard_backend.billing import (
@@ -62,18 +64,22 @@ from hearthguard_core.clock import Clock, SystemClock
 from hearthguard_core.crypto import TokenCipher, generate_encryption_key_b64
 from hearthguard_core.db.models import (
     ActivityAlertRow,
+    CameraLiveFrameRow,
     CameraRow,
     CaregiverScheduleRow,
     CaregiverVisitRow,
     ConsentRecordRow,
     ContactRow,
     DailyDigestRow,
+    DeadManHeartbeatRow,
     HomeRow,
     HomeStateRow,
     IncidentRow,
     MediaAuditLogRow,
     RingAccountRow,
     TelemetryEventRow,
+    VisionJobRow,
+    WebhookDedupeRow,
 )
 from hearthguard_core.db.queue import DurableJobQueue
 from hearthguard_core.db.session import DatabaseManager
@@ -181,6 +187,23 @@ class ConsentRecordRequest(BaseModel):
     notes: str | None = Field(default=None, max_length=500)
 
 
+class HomeCreateRequest(BaseModel):
+    home_id: str | None = Field(default=None, max_length=64)
+    display_name: str = Field(min_length=1, max_length=128)
+    org_id: str = Field(default="family_default", min_length=1, max_length=64)
+    timezone: str = Field(default="America/Los_Angeles", min_length=1, max_length=64)
+
+
+class HomeUpdateRequest(BaseModel):
+    display_name: str = Field(min_length=1, max_length=128)
+    timezone: str = Field(default="America/Los_Angeles", min_length=1, max_length=64)
+
+
+class SimulationRunRequest(BaseModel):
+    camera_id: str | None = Field(default=None, max_length=128)
+    scenario: Literal["walk_through", "fall_drill"] = "walk_through"
+
+
 @dataclass
 class _PendingOAuthState:
     home_id: str
@@ -233,6 +256,7 @@ def _render_ring_link_html(
     nonce: str = "",
     time_str: str = "",
     completed: bool = False,
+    dashboard_url: str = "",
 ) -> str:
     safe_home = html.escape(home_id)
     if camera_names:
@@ -244,6 +268,15 @@ def _render_ring_link_html(
             if not completed and nonce and time_str
             else '<div id="cam-list"><p>No cameras synced yet. They will appear automatically '
             "once shared in Ring.</p></div>"
+        )
+    dash_block = '<div id="dash-cta"></div>'
+    if dashboard_url.startswith(("https://", "http://")):
+        safe_dash = html.escape(dashboard_url, quote=True)
+        dash_block = (
+            '<div id="dash-cta" style="margin:1rem 0">'
+            f'<a href="{safe_dash}" style="display:inline-block;padding:.65rem 1.1rem;'
+            "border-radius:8px;background:#2563eb;color:#fff;text-decoration:none;"
+            'font-weight:600">Open Family Safety Dashboard</a></div>'
         )
     link_block = ""
     if home_url.startswith(("https://", "http://")):
@@ -273,6 +306,7 @@ def _render_ring_link_html(
             "var headingEl=document.getElementById('link-heading');"
             "var countEl=document.getElementById('cam-heading');"
             "var listEl=document.getElementById('cam-list');"
+            "var dashEl=document.getElementById('dash-cta');"
             "var btn=document.getElementById('complete-btn');"
             "if(!form||!window.fetch){return;}"
             "var body=new URLSearchParams({"
@@ -293,9 +327,16 @@ def _render_ring_link_html(
             "btn.disabled=false;return;}"
             "var cams=(res.data&&res.data.cameras)||[];"
             "headingEl.textContent='Ring Account Active';"
-            "statusEl.textContent='Integration completed! You can return to the Ring app now.';"
+            "statusEl.textContent='Integration completed! You can open your dashboard or return to Ring.';"
             "form.style.display='none';"
             "countEl.textContent='Connected Cameras ('+cams.length+')';"
+            "if(dashEl&&res.data&&typeof res.data.dashboard_url==='string'&&"
+            "(res.data.dashboard_url.indexOf('https://')===0||res.data.dashboard_url.indexOf('http://')===0)){"
+            "var a=document.createElement('a');"
+            "a.href=res.data.dashboard_url;"
+            "a.textContent='Open Family Safety Dashboard';"
+            "a.style.cssText='display:inline-block;padding:.65rem 1.1rem;border-radius:8px;background:#2563eb;color:#fff;text-decoration:none;font-weight:600;margin:0.75rem 0';"
+            "dashEl.replaceChildren(a);}"
             "if(cams.length>0){"
             "var ul=document.createElement('ul');"
             "cams.forEach(function(c){"
@@ -328,6 +369,7 @@ def _render_ring_link_html(
         f"<h1 id='link-heading'>{heading}</h1>"
         f"<p>Your Ring cameras are connected to HearthGuard (<strong>{safe_home}</strong>).</p>"
         f"{action_block}"
+        f"{dash_block}"
         f"<h2 id='cam-heading'>Connected Cameras ({len(camera_names)})</h2>{cam_html}"
         f"{link_block}"
         "<p class='note'>HearthGuard is strictly video-only (zero audio capture, zero facial "
@@ -423,6 +465,7 @@ def create_app(
     watchdog: DeadManWatchdog | None = None,
     clock: Clock | None = None,
     auto_create_schema: bool = True,
+    enable_background_tasks: bool | None = None,
 ) -> FastAPI:
     """Create the HearthGuard FastAPI application (Phases 1 & 2)."""
     active_clock: Clock = clock or SystemClock()
@@ -589,12 +632,10 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
         require_internal_auth(authorization)
 
-    async def _authorize_home(
-        home_id: str,
-        authorization: str | None,
-        *,
-        require_write: bool,
+    async def require_session_principal(
+        authorization: str | None = Header(default=None, alias="Authorization"),
     ) -> TenantPrincipal:
+        """Fail-closed session authenticator supporting hg_home_*, hg_org_*, and Admin Key."""
         if authorization:
             parts = authorization.strip().split(None, 1)
             if (
@@ -610,16 +651,6 @@ def create_app(
                         detail="Invalid, expired, or revoked tenant token",
                         headers={"WWW-Authenticate": "Bearer"},
                     )
-                async with active_db.session() as session:
-                    home = await session.get(HomeRow, home_id)
-                target_org = home.org_id if home is not None else None
-                if not principal.can_access_home(
-                    home_id, target_org_id=target_org, require_write=require_write
-                ):
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="Forbidden: token does not grant access to this home",
-                    )
                 return principal
 
         require_admin_auth(authorization)
@@ -630,6 +661,28 @@ def create_app(
             token_id=None,
             label="Platform Admin",
         )
+
+    async def _authorize_home(
+        home_id: str,
+        authorization: str | None,
+        *,
+        require_write: bool,
+    ) -> TenantPrincipal:
+        principal = await require_session_principal(authorization)
+        if principal.role == "super_admin":
+            return principal
+        await _ensure_schema()
+        async with active_db.session() as session:
+            home = await session.get(HomeRow, home_id)
+        target_org = home.org_id if home is not None else None
+        if not principal.can_access_home(
+            home_id, target_org_id=target_org, require_write=require_write
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: token does not grant access to this home",
+            )
+        return principal
 
     async def require_home_read(
         home_id: str,
@@ -659,18 +712,136 @@ def create_app(
                 await active_db.create_schema()
             schema_ready = True
 
+    async def _ingest_telemetry_event(event: TelemetryEvent) -> IncidentRow | None:
+        await _ensure_schema()
+        received_telemetry.append(event)
+        now_ms = active_clock.now_ms()
+        async with active_db.session() as session, session.begin():
+            session.add(
+                TelemetryEventRow(
+                    event_id=event.event_id,
+                    org_id=event.org_id,
+                    home_id=event.home_id,
+                    camera_id=event.camera_id,
+                    room_name=event.room_name,
+                    event_type=event.event_type.value,
+                    camera_state=event.camera_state.value,
+                    down_tier=event.down_tier.value,
+                    timestamp_ms=event.timestamp_ms,
+                    payload_json=event.model_dump_json(),
+                    created_at_ms=now_ms,
+                )
+            )
+        await rule_engine.sync_telemetry(event)
+        return await incident_service.handle_telemetry_event(event)
+
+    async def _ingest_usage_dict(payload: dict[str, Any]) -> None:
+        await cost_telemetry.record_usage(
+            home_id=str(payload["home_id"]),
+            org_id=str(payload.get("org_id") or "family_default"),
+            inference_frames=int(payload.get("inference_frames") or 0),
+            inference_cpu_ms=int(payload.get("inference_cpu_ms") or 0),
+            rtsps_egress_mb=float(payload.get("rtsps_egress_mb") or 0.0),
+            snapshot_fetches=int(payload.get("snapshot_fetches") or 0),
+        )
+
+    embedded_vision_ref: list[Any] = []
+
+    def _get_embedded_vision() -> Any:
+        if not embedded_vision_ref:
+            from hearthguard_vision.runtime import MultiHomeVisionRuntime, load_pose_engine_from_env
+
+            async def _sink(ev: TelemetryEvent) -> None:
+                await _ingest_telemetry_event(ev)
+
+            embedded_vision_ref.append(
+                MultiHomeVisionRuntime(
+                    db=active_db,
+                    engine=load_pose_engine_from_env(),
+                    ring_client=active_ring_client,
+                    cipher=active_cipher,
+                    auth_config=active_auth_config,
+                    telemetry_sink=_sink,
+                    usage_sink=_ingest_usage_dict,
+                    clock=active_clock,
+                    worker_id="backend-fallback-vision",
+                )
+            )
+        return embedded_vision_ref[0]
+
+    active_bg_tasks = (
+        enable_background_tasks
+        if enable_background_tasks is not None
+        else _parse_bool_env(
+            "HEARTHGUARD_ENABLE_BACKGROUND_LOOPS",
+            default=(active_db.is_postgres and clock is None),
+        )
+    )
+
+    async def _background_maintenance_loop(stop_ev: asyncio.Event) -> None:
+        last_esc_ms = 0
+        last_beat_ms = 0
+        last_rules_ms = 0
+        while not stop_ev.is_set():
+            now_ms = active_clock.now_ms()
+            try:
+                if now_ms - last_esc_ms >= 10_000:
+                    await incident_service.tick_escalations()
+                    last_esc_ms = now_ms
+                if now_ms - last_beat_ms >= 25_000:
+                    await active_watchdog.beat(
+                        "hearthguard-backend",
+                        details={"status": "healthy"},
+                    )
+                    last_beat_ms = now_ms
+                if now_ms - last_rules_ms >= 60_000:
+                    await rule_engine.evaluate_all_homes()
+                    await digest_service.deliver_due_digests()
+                    await refresher.refresh_due_accounts()
+                    last_rules_ms = now_ms
+
+                # Stale-job safety net: if dedicated hearthguard-vision worker hasn't claimed a job within 5s
+                async with active_db.session() as session:
+                    vis_hb = await session.get(DeadManHeartbeatRow, "hearthguard-vision")
+                vision_worker_fresh = (
+                    vis_hb is not None and (now_ms - vis_hb.last_heartbeat_ms) <= 60_000
+                )
+                if not vision_worker_fresh:
+                    rt = _get_embedded_vision()
+                    await rt.process_one_job(max_created_at_ms=now_ms - 5_000)
+            except Exception as exc:
+                logger.warning("backend_maintenance_tick_error", error=str(exc))
+
+            try:
+                await asyncio.wait_for(stop_ev.wait(), timeout=3.0)
+            except TimeoutError:
+                continue
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         await _ensure_schema()
-        yield
-        if owns_ring_client:
-            await active_ring_client.aclose()
-        if owns_notifier and isinstance(active_notifier, TwilioRestDispatcher):
-            await active_notifier.aclose()
-        if owns_watchdog:
-            await active_watchdog.aclose()
-        if owns_db:
-            await active_db.dispose()
+        stop_ev = asyncio.Event()
+        bg_task: asyncio.Task[None] | None = None
+        if active_bg_tasks:
+            bg_task = asyncio.create_task(_background_maintenance_loop(stop_ev))
+        try:
+            yield
+        finally:
+            stop_ev.set()
+            if bg_task is not None:
+                bg_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await bg_task
+            if embedded_vision_ref:
+                await embedded_vision_ref[0].aclose()
+            if owns_ring_client:
+                await active_ring_client.aclose()
+            if owns_notifier and isinstance(active_notifier, TwilioRestDispatcher):
+                await active_notifier.aclose()
+            if owns_watchdog:
+                await active_watchdog.aclose()
+            if owns_db:
+                await active_db.dispose()
 
     app = FastAPI(title="HearthGuard API", version="0.4.0", lifespan=lifespan)
 
@@ -1217,6 +1388,25 @@ def create_app(
                 matched_acct, nonce=nonce
             )
 
+        dashboard_url = ""
+        is_local_env = os.environ.get("HEARTHGUARD_ENV", "local").strip().lower() in {
+            "",
+            "local",
+            "dev",
+            "development",
+            "test",
+        }
+        is_localhost_url = web_base.startswith(("http://localhost", "http://127.0.0.1"))
+        if web_base.startswith(("https://", "http://")) and (is_local_env or not is_localhost_url):
+            issued_link_tok = await tenant_tokens.issue_token(
+                home_id=matched_acct.home_id,
+                org_id=matched_acct.org_id,
+                role="family_admin",
+                label="Ring Linked Family Passkey",
+                ttl_days=90,
+            )
+            dashboard_url = f"{web_base.rstrip('/')}/dashboard#token={issued_link_tok.raw_token}"
+
         accept = request.headers.get("accept", "").lower()
         wants_json = is_json_body or ("application/json" in accept and "text/html" not in accept)
         if wants_json:
@@ -1228,6 +1418,7 @@ def create_app(
                     "home_id": matched_acct.home_id,
                     "camera_count": len(synced),
                     "cameras": synced,
+                    "dashboard_url": dashboard_url,
                 },
                 headers={"Cache-Control": "no-store"},
             )
@@ -1238,6 +1429,7 @@ def create_app(
             camera_names=[str(c.get("name") or c.get("device_id") or "") for c in synced],
             home_url=home_url,
             completed=True,
+            dashboard_url=dashboard_url,
         )
         return HTMLResponse(content=html_doc, headers={"Cache-Control": "no-store"})
 
@@ -1725,27 +1917,7 @@ def create_app(
     )
     async def ingest_telemetry(event: TelemetryEvent) -> dict[str, Any]:
         """Receive ADR-005 TelemetryEvents, persist them, and drive incident escalation."""
-        await _ensure_schema()
-        received_telemetry.append(event)
-        now_ms = active_clock.now_ms()
-        async with active_db.session() as session, session.begin():
-            session.add(
-                TelemetryEventRow(
-                    event_id=event.event_id,
-                    org_id=event.org_id,
-                    home_id=event.home_id,
-                    camera_id=event.camera_id,
-                    room_name=event.room_name,
-                    event_type=event.event_type.value,
-                    camera_state=event.camera_state.value,
-                    down_tier=event.down_tier.value,
-                    timestamp_ms=event.timestamp_ms,
-                    payload_json=event.model_dump_json(),
-                    created_at_ms=now_ms,
-                )
-            )
-        await rule_engine.sync_telemetry(event)
-        incident = await incident_service.handle_telemetry_event(event)
+        incident = await _ingest_telemetry_event(event)
         logger.info(
             "telemetry_event_ingested",
             event_type=event.event_type.value,
@@ -2261,6 +2433,753 @@ def create_app(
             has_deadman_url=bool(active_watchdog.external_ping_url),
         )
         return report.to_dict()
+
+    # --- Session Auto-Discovery, Home Management & Live Ingestion Inspector ---
+
+    @app.get("/v1/auth/session")
+    async def get_auth_session(
+        principal: TenantPrincipal = Depends(require_session_principal),
+    ) -> dict[str, Any]:
+        """Validate bearer passkey/admin key and return accessible homes (zero manual Home ID needed)."""
+        await _ensure_schema()
+        async with active_db.session() as session:
+            if principal.role == "super_admin":
+                homes = list(
+                    (
+                        await session.execute(
+                            select(HomeRow).order_by(HomeRow.updated_at_ms.desc())
+                        )
+                    ).scalars()
+                )
+            elif principal.role == "org_admin" and principal.org_id:
+                homes = list(
+                    (
+                        await session.execute(
+                            select(HomeRow)
+                            .where(HomeRow.org_id == principal.org_id)
+                            .order_by(HomeRow.updated_at_ms.desc())
+                        )
+                    ).scalars()
+                )
+            elif principal.home_id:
+                h_row = await session.get(HomeRow, principal.home_id)
+                if h_row is None:
+                    now_ms = active_clock.now_ms()
+                    async with active_db.session() as w_sess, w_sess.begin():
+                        if await w_sess.get(HomeRow, principal.home_id) is None:
+                            w_sess.add(
+                                HomeRow(
+                                    home_id=principal.home_id,
+                                    org_id=principal.org_id or "family_default",
+                                    display_name=principal.home_id,
+                                    created_at_ms=now_ms,
+                                    updated_at_ms=now_ms,
+                                )
+                            )
+                    h_row = await session.get(HomeRow, principal.home_id)
+                homes = [h_row] if h_row is not None else []
+            else:
+                homes = []
+
+            home_summaries: list[dict[str, Any]] = []
+            for h in homes:
+                cam_count = int(
+                    (
+                        await session.execute(
+                            select(func.count())
+                            .select_from(CameraRow)
+                            .where(CameraRow.home_id == h.home_id)
+                        )
+                    ).scalar_one()
+                )
+                ring_count = int(
+                    (
+                        await session.execute(
+                            select(func.count())
+                            .select_from(RingAccountRow)
+                            .where(
+                                RingAccountRow.home_id == h.home_id,
+                                RingAccountRow.auth_status == "ACTIVE",
+                            )
+                        )
+                    ).scalar_one()
+                )
+                open_incidents = int(
+                    (
+                        await session.execute(
+                            select(func.count())
+                            .select_from(IncidentRow)
+                            .where(
+                                IncidentRow.home_id == h.home_id,
+                                IncidentRow.status == "OPEN",
+                            )
+                        )
+                    ).scalar_one()
+                )
+                st = await session.get(HomeStateRow, h.home_id)
+                home_summaries.append(
+                    {
+                        "home_id": h.home_id,
+                        "org_id": h.org_id,
+                        "display_name": h.display_name,
+                        "timezone": h.timezone,
+                        "camera_count": cam_count,
+                        "ring_linked": ring_count > 0,
+                        "open_incident_count": open_incidents,
+                        "occupancy_state": st.occupancy_state
+                        if st is not None
+                        else "HOME_OCCUPIED",
+                    }
+                )
+
+        return {
+            "principal": {
+                "role": principal.role,
+                "org_id": principal.org_id,
+                "home_id": principal.home_id,
+                "label": principal.label,
+                "can_write": principal.role in ("super_admin", "org_admin", "family_admin"),
+            },
+            "homes": home_summaries,
+        }
+
+    @app.post("/v1/homes", status_code=status.HTTP_201_CREATED)
+    async def create_home(
+        body: HomeCreateRequest,
+        principal: TenantPrincipal = Depends(require_session_principal),
+    ) -> dict[str, Any]:
+        """Provision a new home record for super_admin or matching org_admin."""
+        await _ensure_schema()
+        if principal.role not in ("super_admin", "org_admin"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only platform or organization admins can create new homes",
+            )
+        target_org = principal.org_id if principal.role == "org_admin" else body.org_id
+        assert target_org is not None
+        slug = "".join(ch if ch.isalnum() else "_" for ch in body.display_name.lower()).strip("_")[
+            :24
+        ]
+        hid = (body.home_id or "").strip() or f"home_{slug or 'main'}_{uuid4().hex[:6]}"
+        now_ms = active_clock.now_ms()
+        async with active_db.session() as session, session.begin():
+            existing = await session.get(HomeRow, hid)
+            if existing is None:
+                session.add(
+                    HomeRow(
+                        home_id=hid,
+                        org_id=target_org,
+                        display_name=body.display_name.strip(),
+                        timezone=body.timezone.strip(),
+                        created_at_ms=now_ms,
+                        updated_at_ms=now_ms,
+                    )
+                )
+            else:
+                existing.display_name = body.display_name.strip()
+                existing.timezone = body.timezone.strip()
+                existing.updated_at_ms = now_ms
+        return {
+            "home_id": hid,
+            "org_id": target_org,
+            "display_name": body.display_name.strip(),
+            "timezone": body.timezone.strip(),
+        }
+
+    @app.put("/v1/homes/{home_id}", dependencies=[Depends(require_home_write)])
+    async def update_home_settings(home_id: str, body: HomeUpdateRequest) -> dict[str, Any]:
+        await _ensure_schema()
+        now_ms = active_clock.now_ms()
+        async with active_db.session() as session, session.begin():
+            home = await session.get(HomeRow, home_id)
+            if home is None:
+                home = HomeRow(
+                    home_id=home_id,
+                    display_name=body.display_name.strip(),
+                    timezone=body.timezone.strip(),
+                    created_at_ms=now_ms,
+                    updated_at_ms=now_ms,
+                )
+                session.add(home)
+            else:
+                home.display_name = body.display_name.strip()
+                home.timezone = body.timezone.strip()
+                home.updated_at_ms = now_ms
+        return {
+            "home_id": home_id,
+            "display_name": body.display_name.strip(),
+            "timezone": body.timezone.strip(),
+        }
+
+    @app.post("/v1/homes/{home_id}/ring/oauth-start", dependencies=[Depends(require_home_write)])
+    async def home_ring_oauth_start(home_id: str) -> dict[str, str]:
+        """Start Partner-initiated Ring OAuth PKCE S256 linking scoped to `home_id`."""
+        await _ensure_schema()
+        now_ms = active_clock.now_ms()
+        _prune_expired_oauth_states(now_ms)
+        async with active_db.session() as session:
+            home = await session.get(HomeRow, home_id)
+        org_id = home.org_id if home is not None else "family_default"
+        pkce = generate_pkce_pair()
+        strategy = PartnerInitiatedPkceStrategy()
+        authorize_url = strategy.build_authorize_url(active_auth_config, pkce)
+        pending_oauth[pkce.state] = _PendingOAuthState(
+            home_id=home_id,
+            org_id=org_id,
+            pkce=pkce,
+            created_at_ms=now_ms,
+        )
+        return {
+            "mode": strategy.mode_name,
+            "state": pkce.state,
+            "authorize_url": authorize_url,
+        }
+
+    @app.post("/v1/homes/{home_id}/ring/sync", dependencies=[Depends(require_home_write)])
+    async def sync_home_ring_devices(home_id: str) -> dict[str, Any]:
+        """Re-sync all active Ring accounts linked to `home_id`."""
+        await _ensure_schema()
+        async with active_db.session() as session:
+            accts = list(
+                (
+                    await session.execute(
+                        select(RingAccountRow).where(RingAccountRow.home_id == home_id)
+                    )
+                ).scalars()
+            )
+        if not accts:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No Ring account is linked to this home yet. Link via the Ring app or OAuth.",
+            )
+        all_cams: list[dict[str, Any]] = []
+        for acct in accts:
+            synced = await _sync_account_devices(acct.ring_account_id)
+            all_cams.extend(synced)
+        return {
+            "home_id": home_id,
+            "accounts_synced": len(accts),
+            "camera_count": len(all_cams),
+            "cameras": all_cams,
+        }
+
+    @app.get("/v1/homes/{home_id}/ingestion", dependencies=[Depends(require_home_read)])
+    async def get_home_live_ingestion(home_id: str, response: Response) -> dict[str, Any]:
+        """Return real-time ingestion queue, Ring link status, worker health, live frames & telemetry."""
+        await _ensure_schema()
+        response.headers["Cache-Control"] = "no-store"
+        now_ms = active_clock.now_ms()
+
+        async with active_db.session() as session:
+            home = await session.get(HomeRow, home_id)
+            st = await session.get(HomeStateRow, home_id)
+            cam_rows = list(
+                (
+                    await session.execute(
+                        select(CameraRow)
+                        .where(CameraRow.home_id == home_id)
+                        .order_by(CameraRow.room_name.asc())
+                    )
+                ).scalars()
+            )
+            cam_ids = [c.camera_id for c in cam_rows]
+
+            ring_rows = list(
+                (
+                    await session.execute(
+                        select(RingAccountRow)
+                        .where(RingAccountRow.home_id == home_id)
+                        .order_by(RingAccountRow.updated_at_ms.desc())
+                    )
+                ).scalars()
+            )
+
+            status_counts_raw = (
+                await session.execute(
+                    select(VisionJobRow.status, func.count())
+                    .where(VisionJobRow.home_id == home_id)
+                    .group_by(VisionJobRow.status)
+                )
+            ).all()
+            queue_counts: dict[str, int] = {"PENDING": 0, "PROCESSING": 0, "DONE": 0, "FAILED": 0}
+            for st_name, cnt in status_counts_raw:
+                queue_counts[str(st_name)] = int(cnt)
+
+            recent_jobs = list(
+                (
+                    await session.execute(
+                        select(VisionJobRow)
+                        .where(VisionJobRow.home_id == home_id)
+                        .order_by(VisionJobRow.created_at_ms.desc())
+                        .limit(25)
+                    )
+                ).scalars()
+            )
+
+            recent_webhooks: list[WebhookDedupeRow] = []
+            if cam_ids:
+                recent_webhooks = list(
+                    (
+                        await session.execute(
+                            select(WebhookDedupeRow)
+                            .where(WebhookDedupeRow.camera_id.in_(cam_ids))
+                            .order_by(WebhookDedupeRow.received_at_ms.desc())
+                            .limit(20)
+                        )
+                    ).scalars()
+                )
+
+            live_frames = list(
+                (
+                    await session.execute(
+                        select(CameraLiveFrameRow).where(
+                            CameraLiveFrameRow.home_id == home_id,
+                            CameraLiveFrameRow.expires_at_ms >= now_ms,
+                        )
+                    )
+                ).scalars()
+            )
+
+            recent_tel = list(
+                (
+                    await session.execute(
+                        select(TelemetryEventRow)
+                        .where(TelemetryEventRow.home_id == home_id)
+                        .order_by(TelemetryEventRow.timestamp_ms.desc())
+                        .limit(30)
+                    )
+                ).scalars()
+            )
+
+            heartbeats = list((await session.execute(select(DeadManHeartbeatRow))).scalars())
+
+        hb_by_name = {hb.service_name: hb for hb in heartbeats}
+
+        def _worker_summary(name: str) -> dict[str, Any]:
+            hb = hb_by_name.get(name)
+            if hb is None:
+                return {
+                    "service_name": name,
+                    "online": False,
+                    "last_heartbeat_ms": None,
+                    "age_sec": None,
+                    "details": {},
+                }
+            age_sec = max(0.0, round((now_ms - hb.last_heartbeat_ms) / 1000.0, 1))
+            return {
+                "service_name": name,
+                "online": age_sec <= 90.0,
+                "last_heartbeat_ms": hb.last_heartbeat_ms,
+                "age_sec": age_sec,
+                "details": json.loads(hb.details_json) if hb.details_json else {},
+            }
+
+        frames_by_cam = {
+            f.camera_id: {
+                "camera_id": f.camera_id,
+                "camera_state": f.camera_state,
+                "person_count": f.person_count,
+                "inference_ms": f.inference_ms,
+                "source_kind": f.source_kind,
+                "overlay_jpeg_b64": f.overlay_jpeg_b64,
+                "updated_at_ms": f.updated_at_ms,
+            }
+            for f in live_frames
+        }
+        # Merge any in-memory debug_hub frame if newer
+        for cid in cam_ids:
+            mem_frame = debug_hub.get(cid)
+            existing_f = frames_by_cam.get(cid)
+            prev_updated_ms = (
+                existing_f["updated_at_ms"]
+                if existing_f is not None and isinstance(existing_f["updated_at_ms"], int)
+                else 0
+            )
+            if mem_frame is not None and (
+                existing_f is None or mem_frame.timestamp_ms > prev_updated_ms
+            ):
+                frames_by_cam[cid] = {
+                    "camera_id": cid,
+                    "camera_state": mem_frame.camera_state,
+                    "person_count": mem_frame.person_count,
+                    "inference_ms": round(mem_frame.inference_ms, 2),
+                    "source_kind": "debug_push",
+                    "overlay_jpeg_b64": base64.b64encode(mem_frame.jpeg_bytes).decode("ascii"),
+                    "updated_at_ms": mem_frame.timestamp_ms,
+                }
+
+        return {
+            "home_id": home_id,
+            "display_name": home.display_name if home is not None else home_id,
+            "last_webhook_received_ms": st.last_webhook_received_ms if st is not None else None,
+            "ring_accounts": [
+                {
+                    "ring_account_id": r.ring_account_id,
+                    "linking_mode": r.linking_mode,
+                    "auth_status": r.auth_status,
+                    "token_version": r.token_version,
+                    "expires_at_ms": r.expires_at_ms,
+                    "last_refresh_at_ms": r.last_refresh_at_ms,
+                    "last_error": r.last_error,
+                }
+                for r in ring_rows
+            ],
+            "worker_health": {
+                "vision": _worker_summary("hearthguard-vision"),
+                "backend": _worker_summary("hearthguard-backend"),
+            },
+            "queue_counts": queue_counts,
+            "recent_jobs": [
+                {
+                    "job_id": j.job_id,
+                    "camera_id": j.camera_id,
+                    "job_type": j.job_type,
+                    "status": j.status,
+                    "attempts": j.attempts,
+                    "locked_by": j.locked_by,
+                    "last_error": j.last_error,
+                    "created_at_ms": j.created_at_ms,
+                    "completed_at_ms": j.completed_at_ms,
+                    "duration_ms": (
+                        j.completed_at_ms - (j.locked_at_ms or j.created_at_ms)
+                        if j.completed_at_ms is not None
+                        else None
+                    ),
+                }
+                for j in recent_jobs
+            ],
+            "recent_webhooks": [
+                {
+                    "request_id": w.request_id,
+                    "provider": w.provider,
+                    "event_type": w.event_type,
+                    "camera_id": w.camera_id,
+                    "received_at_ms": w.received_at_ms,
+                }
+                for w in recent_webhooks
+            ],
+            "live_frames": list(frames_by_cam.values()),
+            "recent_telemetry": [
+                {
+                    "event_id": t.event_id,
+                    "camera_id": t.camera_id,
+                    "room_name": t.room_name,
+                    "event_type": t.event_type,
+                    "camera_state": t.camera_state,
+                    "down_tier": t.down_tier,
+                    "timestamp_ms": t.timestamp_ms,
+                }
+                for t in recent_tel
+            ],
+        }
+
+    async def _await_or_execute_job(job_id: str) -> dict[str, Any]:
+        """Give dedicated vision worker up to 1.8s to complete `job_id`, else run embedded fallback."""
+        now_ms = active_clock.now_ms()
+        async with active_db.session() as session:
+            vis_hb = await session.get(DeadManHeartbeatRow, "hearthguard-vision")
+        vision_online = vis_hb is not None and (now_ms - vis_hb.last_heartbeat_ms) <= 45_000
+
+        if vision_online:
+            for _ in range(6):
+                await asyncio.sleep(0.3)
+                async with active_db.session() as session:
+                    j_check = await session.get(VisionJobRow, job_id)
+                if j_check is not None and j_check.status in ("DONE", "FAILED"):
+                    return {
+                        "job_id": j_check.job_id,
+                        "status": j_check.status,
+                        "locked_by": j_check.locked_by,
+                        "last_error": j_check.last_error,
+                    }
+
+        rt = _get_embedded_vision()
+        while True:
+            async with active_db.session() as session:
+                j_row = await session.get(VisionJobRow, job_id)
+            if j_row is None or j_row.status != "PENDING":
+                break
+            await rt.process_one_job()
+
+        async with active_db.session() as session:
+            final_job = await session.get(VisionJobRow, job_id)
+        return {
+            "job_id": job_id,
+            "status": final_job.status if final_job is not None else "UNKNOWN",
+            "locked_by": final_job.locked_by if final_job is not None else None,
+            "last_error": final_job.last_error if final_job is not None else None,
+        }
+
+    @app.post(
+        "/v1/homes/{home_id}/cameras/{camera_id}/probe",
+        dependencies=[Depends(require_home_write)],
+    )
+    async def probe_home_camera_now(home_id: str, camera_id: str) -> dict[str, Any]:
+        """Trigger an immediate video-only snapshot probe & pose overlay update for `camera_id`."""
+        await _ensure_schema()
+        now_ms = active_clock.now_ms()
+        async with active_db.session() as session, session.begin():
+            cam = await session.get(CameraRow, camera_id)
+            if cam is None or cam.home_id != home_id:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found in home"
+                )
+            job_id = await queue.enqueue_job(
+                session,
+                home_id=home_id,
+                camera_id=camera_id,
+                job_type="snapshot_watch",
+                payload={"requested_by": "dashboard_probe"},
+                now_ms=now_ms,
+            )
+
+        outcome = await _await_or_execute_job(job_id)
+        async with active_db.session() as session:
+            lf = await session.get(CameraLiveFrameRow, camera_id)
+        return {
+            **outcome,
+            "camera_id": camera_id,
+            "has_live_frame": lf is not None,
+            "live_frame": (
+                {
+                    "camera_id": lf.camera_id,
+                    "camera_state": lf.camera_state,
+                    "person_count": lf.person_count,
+                    "inference_ms": lf.inference_ms,
+                    "source_kind": lf.source_kind,
+                    "overlay_jpeg_b64": lf.overlay_jpeg_b64,
+                    "updated_at_ms": lf.updated_at_ms,
+                }
+                if lf is not None
+                else None
+            ),
+        }
+
+    @app.post("/v1/homes/{home_id}/simulate", dependencies=[Depends(require_home_write)])
+    async def run_home_pipeline_simulation(
+        home_id: str, body: SimulationRunRequest
+    ) -> dict[str, Any]:
+        """Run an end-to-end `walk_through` or `fall_drill` simulation through queue + VisionPipeline."""
+        await _ensure_schema()
+        now_ms = active_clock.now_ms()
+        async with active_db.session() as session, session.begin():
+            home = await session.get(HomeRow, home_id)
+            if home is None:
+                home = HomeRow(
+                    home_id=home_id,
+                    display_name=home_id,
+                    created_at_ms=now_ms,
+                    updated_at_ms=now_ms,
+                )
+                session.add(home)
+                await session.flush()
+
+            cam: CameraRow | None = None
+            if body.camera_id:
+                cand = await session.get(CameraRow, body.camera_id)
+                if cand is not None and cand.home_id == home_id:
+                    cam = cand
+            if cam is None:
+                first_cam = (
+                    await session.execute(
+                        select(CameraRow)
+                        .where(CameraRow.home_id == home_id)
+                        .order_by(CameraRow.created_at_ms.asc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                cam = first_cam
+            if cam is None:
+                demo_cid = f"cam_demo_{home_id[:20]}"
+                cam = CameraRow(
+                    camera_id=demo_cid,
+                    home_id=home_id,
+                    org_id=home.org_id,
+                    room_name="Living Room (Demo)",
+                    provider="replay_file",
+                    power_source="wired",
+                    online_status="online",
+                    has_active_plan=True,
+                    motion_events_enabled=True,
+                    recording_access_enabled=True,
+                    created_at_ms=now_ms,
+                    updated_at_ms=now_ms,
+                )
+                session.add(cam)
+                await session.flush()
+
+            target_cam_id = cam.camera_id
+            target_room = cam.room_name
+            job_id = await queue.enqueue_job(
+                session,
+                home_id=home_id,
+                camera_id=target_cam_id,
+                job_type="synthetic_demo",
+                payload={"scenario": body.scenario, "room_name": target_room},
+                now_ms=now_ms,
+            )
+
+        outcome = await _await_or_execute_job(job_id)
+        return {
+            **outcome,
+            "home_id": home_id,
+            "camera_id": target_cam_id,
+            "scenario": body.scenario,
+        }
+
+    @app.get("/v1/homes/{home_id}/incidents/{incident_id}")
+    async def get_home_incident_detail(
+        home_id: str,
+        incident_id: str,
+        response: Response,
+        principal: TenantPrincipal = Depends(require_home_read),
+    ) -> dict[str, Any]:
+        """Inspect incident details & face-blurred frames inside the dashboard (records audit log)."""
+        await _ensure_schema()
+        async with active_db.session() as session:
+            inc = await session.get(IncidentRow, incident_id)
+        if inc is None or inc.home_id != home_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found in home"
+            )
+        view = await incident_service.record_media_view(
+            incident_id=incident_id,
+            actor=f"{principal.label} ({principal.role})",
+            action="view_incident",
+            channel="dashboard",
+        )
+        if view is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found")
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "incident_id": view.incident_id,
+            "room_name": view.room_name,
+            "down_tier": view.down_tier,
+            "status": view.status,
+            "resident_display_name": view.resident_display_name,
+            "resident_phone_e164": view.resident_phone_e164,
+            "stood_back_up_at_ms": view.stood_back_up_at_ms,
+            "ack_action": view.ack_action,
+            "acked_by": view.acked_by,
+            "acked_channel": view.acked_channel,
+            "acked_at_ms": view.acked_at_ms,
+            "blurred_frames_b64": view.blurred_frames_b64,
+            "created_at_ms": view.created_at_ms,
+            "disclaimer": view.disclaimer,
+            "viewer_contact_name": principal.label,
+        }
+
+    @app.post("/v1/homes/{home_id}/incidents/{incident_id}/ack")
+    async def ack_home_incident_from_dashboard(
+        home_id: str,
+        incident_id: str,
+        body: AckSubmitRequest,
+        principal: TenantPrincipal = Depends(require_home_write),
+    ) -> dict[str, Any]:
+        """Explicit POST acknowledgment of an incident from the authenticated Family Dashboard."""
+        await _ensure_schema()
+        async with active_db.session() as session:
+            inc = await session.get(IncidentRow, incident_id)
+        if inc is None or inc.home_id != home_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found in home"
+            )
+        updated = await incident_service.acknowledge_incident(
+            incident_id=incident_id,
+            action=body.action,
+            actor=principal.label,
+            channel="dashboard",
+        )
+        if updated is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found")
+        return {
+            "incident_id": updated.incident_id,
+            "status": updated.status,
+            "ack_action": updated.ack_action,
+            "acked_by": updated.acked_by,
+            "acked_channel": updated.acked_channel,
+            "acked_at_ms": updated.acked_at_ms,
+        }
+
+    @app.delete(
+        "/v1/homes/{home_id}/contacts/{contact_id}",
+        dependencies=[Depends(require_home_write)],
+    )
+    async def delete_home_contact(home_id: str, contact_id: str) -> dict[str, str]:
+        await _ensure_schema()
+        async with active_db.session() as session, session.begin():
+            row = await session.get(ContactRow, contact_id)
+            if row is None or row.home_id != home_id:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND, detail="Contact not found in home"
+                )
+            await session.execute(delete(ContactRow).where(ContactRow.contact_id == contact_id))
+        return {"status": "deleted", "contact_id": contact_id}
+
+    @app.delete(
+        "/v1/homes/{home_id}/schedules/{schedule_id}",
+        dependencies=[Depends(require_home_write)],
+    )
+    async def delete_caregiver_schedule(home_id: str, schedule_id: str) -> dict[str, str]:
+        await _ensure_schema()
+        async with active_db.session() as session, session.begin():
+            row = await session.get(CaregiverScheduleRow, schedule_id)
+            if row is None or row.home_id != home_id:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND, detail="Schedule not found in home"
+                )
+            await session.execute(
+                delete(CaregiverScheduleRow).where(CaregiverScheduleRow.schedule_id == schedule_id)
+            )
+        return {"status": "deleted", "schedule_id": schedule_id}
+
+    @app.post(
+        "/v1/homes/{home_id}/digests/generate",
+        dependencies=[Depends(require_home_write)],
+    )
+    async def generate_home_digest_now(home_id: str) -> dict[str, Any]:
+        """Generate today's plain-language summary digest on demand."""
+        await _ensure_schema()
+        now_ms = active_clock.now_ms()
+        async with active_db.session() as session, session.begin():
+            if await session.get(HomeRow, home_id) is None:
+                session.add(
+                    HomeRow(
+                        home_id=home_id,
+                        display_name=home_id,
+                        created_at_ms=now_ms,
+                        updated_at_ms=now_ms,
+                    )
+                )
+        created = await digest_service.generate_for_home(home_id, force=True)
+        if created is not None:
+            return {
+                "digest_id": created.digest_id,
+                "local_date": created.local_date,
+                "summary_text": created.summary_text,
+                "sent_at_ms": created.sent_at_ms,
+                "newly_generated": True,
+            }
+        async with active_db.session() as session:
+            latest = (
+                await session.execute(
+                    select(DailyDigestRow)
+                    .where(DailyDigestRow.home_id == home_id)
+                    .order_by(DailyDigestRow.local_date.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+        if latest is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Unable to generate digest"
+            )
+        return {
+            "digest_id": latest.digest_id,
+            "local_date": latest.local_date,
+            "summary_text": latest.summary_text,
+            "sent_at_ms": latest.sent_at_ms,
+            "newly_generated": False,
+        }
 
     # --- Live Staging Debug Pose Overlay UI (explicit opt-in via HEARTHGUARD_ENABLE_DEBUG_UI) ---
 

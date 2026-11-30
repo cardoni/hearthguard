@@ -499,6 +499,30 @@ class ConsentRecordRow(Base):
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
+class CameraLiveFrameRow(Base):
+    """Single-slot ephemeral face-blurred pose-overlay preview per camera (1h TTL, tenant-scoped)."""
+
+    __tablename__ = "camera_live_frames"
+    __table_args__ = (
+        Index("ix_camera_live_frames_home", "home_id", "updated_at_ms"),
+        Index("ix_camera_live_frames_expires", "expires_at_ms"),
+    )
+
+    camera_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("cameras.camera_id", ondelete="CASCADE"), primary_key=True
+    )
+    home_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("homes.home_id", ondelete="CASCADE"), nullable=False
+    )
+    camera_state: Mapped[str] = mapped_column(String(24), nullable=False, default="IDLE")
+    person_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    inference_ms: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    source_kind: Mapped[str] = mapped_column(String(32), nullable=False, default="snapshot")
+    overlay_jpeg_b64: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    expires_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
 def row_to_dict(row: Base) -> dict[str, Any]:
     """Utility serializer for structured logging and diagnostics (never log raw tokens)."""
     return {c.name: getattr(row, c.name) for c in row.__table__.columns}

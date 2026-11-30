@@ -10,6 +10,7 @@ from hearthguard_vision.geometry import (
 from hearthguard_vision.home_coordinator import CaregiverVisitRecord, HomeOccupancyCoordinator
 from hearthguard_vision.overlay import encode_overlay_jpeg, render_pose_overlay_bgr
 from hearthguard_vision.pipeline import CameraPipelineResult, VisionPipeline
+from hearthguard_vision.runtime import MultiHomeVisionRuntime, load_pose_engine_from_env
 from hearthguard_vision.state_machine import CameraStateMachine
 from hearthguard_vision.tracker import (
     DtByteTracker,
@@ -26,6 +27,7 @@ __all__ = [
     "DtByteTracker",
     "GroundPlaneCalibrator",
     "HomeOccupancyCoordinator",
+    "MultiHomeVisionRuntime",
     "PostureFeatureExtractor",
     "PostureFeatures",
     "ProcessedJobSummary",
@@ -37,6 +39,7 @@ __all__ = [
     "ZoneAssessment",
     "ZoneClassifier",
     "encode_overlay_jpeg",
+    "load_pose_engine_from_env",
     "point_in_polygon",
     "render_pose_overlay_bgr",
 ]

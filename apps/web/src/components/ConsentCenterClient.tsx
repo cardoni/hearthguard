@@ -1,6 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { AuthenticatedPageGate } from "@/components/AuthGateCard";
+import { useAuth } from "@/context/AuthContext";
 import {
   type ConsentRecordSummary,
   type ConsentType,
@@ -10,157 +12,189 @@ import {
 
 const CONSENT_OPTIONS: { value: ConsentType; label: string }[] = [
   { value: "resident_monitoring", label: "Resident Informed Consent (Video-Only Monitoring)" },
-  { value: "caregiver_notice", label: "Visiting Caregiver Notice (Non-Biometric Arrival/Departure)" },
+  {
+    value: "caregiver_notice",
+    label: "Visiting Caregiver Notice (Non-Biometric Arrival/Departure)",
+  },
   { value: "privacy_policy", label: "Privacy Policy (2026-11-v1)" },
-  { value: "terms_of_service", label: "Terms of Service — General-Wellness / Not 911 (2026-11-v1)" },
+  {
+    value: "terms_of_service",
+    label: "Terms of Service — General-Wellness / Not 911 (2026-11-v1)",
+  },
 ];
 
 export function ConsentCenterClient() {
-  const [homeId, setHomeId] = useState("home_demo");
-  const [accessToken, setAccessToken] = useState("");
+  const { activeHomeId, activeHome, accessToken, principal } = useAuth();
   const [consentType, setConsentType] = useState<ConsentType>("resident_monitoring");
   const [acceptedBy, setAcceptedBy] = useState("");
   const [consents, setConsents] = useState<ConsentRecordSummary[]>([]);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  const canWrite = Boolean(principal?.can_write);
+
+  const loadConsents = useCallback(async () => {
+    if (!activeHomeId || !accessToken) return;
+    try {
+      const rows = await fetchHomeConsents(activeHomeId, accessToken);
+      setConsents(rows);
+      setError(null);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Unable to load consent ledger.");
+    }
+  }, [activeHomeId, accessToken]);
+
+  useEffect(() => {
+    void loadConsents();
+  }, [loadConsents]);
+
   async function handleSubmit() {
-    if (!accessToken.trim() || !acceptedBy.trim()) {
-      setStatusMsg("Enter both Access Token and Accepted By name/role before recording consent.");
+    if (!activeHomeId || !accessToken || !acceptedBy.trim()) {
+      setError("Enter the role or name acknowledging consent before submitting.");
       return;
     }
     setSubmitting(true);
+    setError(null);
     setStatusMsg(null);
     try {
       await recordHomeConsent(
-        homeId.trim(),
+        activeHomeId,
         {
           consent_type: consentType,
           policy_version: "2026-11-v1",
           accepted_by: acceptedBy.trim(),
         },
-        accessToken.trim()
+        accessToken
       );
-      const updated = await fetchHomeConsents(homeId.trim(), accessToken.trim());
-      setConsents(updated);
-      setStatusMsg(`Recorded '${consentType}' acknowledgement for ${homeId}.`);
+      setAcceptedBy("");
+      setStatusMsg(`Recorded '${consentType}' acknowledgement for ${activeHome?.display_name ?? activeHomeId}.`);
+      await loadConsents();
     } catch (err: unknown) {
-      setStatusMsg(err instanceof Error ? err.message : "Failed to record consent.");
+      setError(err instanceof Error ? err.message : "Failed to record consent.");
     } finally {
       setSubmitting(false);
     }
   }
 
   return (
-    <section aria-labelledby="legal-heading">
-      <div className="card">
-        <h1 id="legal-heading" style={{ marginTop: 0 }}>
-          Privacy, General-Wellness Notice &amp; Household Consent
-        </h1>
-        <ul>
-          <li>
-            <strong>Video-only (CA Penal Code &sect; 632):</strong> Zero microphone, audio, or
-            two-way talk permissions are ever requested or decoded.
-          </li>
-          <li>
-            <strong>Zero biometrics (CCPA/CPRA &amp; BIPA):</strong> Anonymous 17-point COCO body
-            pose only. Zero facial recognition, voiceprints, or caregiver performance scoring.
-          </li>
-          <li>
-            <strong>Face-blurred alerts &amp; 30-day TTL:</strong> Faces are blurred in memory
-            before incident stills are stored, and frames expire automatically after 30 days.
-          </li>
-          <li>
-            <strong>General-wellness only (Not 911):</strong> HearthGuard alerts designated family
-            contacts and never auto-dials 911.
-          </li>
-        </ul>
-      </div>
-
-      <div className="card">
-        <h2 style={{ marginTop: 0 }}>Record Household Consent or Caregiver Notice</h2>
-        <div className="actions-grid two-col">
-          <label>
-            <span className="muted">Home ID</span>
-            <input
-              type="text"
-              className="field-input"
-              value={homeId}
-              onChange={(e) => setHomeId(e.target.value)}
-            />
-          </label>
-          <label>
-            <span className="muted">Access Token (Home Token or Admin Key)</span>
-            <input
-              type="password"
-              className="field-input"
-              value={accessToken}
-              onChange={(e) => setAccessToken(e.target.value)}
-              placeholder="hg_home_... or Admin Key"
-            />
-          </label>
+    <AuthenticatedPageGate
+      pageTitle="Privacy, General-Wellness Notice & Household Consent"
+      pageDescription="Review video-only privacy guardrails and manage immutable household consent records."
+    >
+      <section aria-labelledby="legal-heading">
+        <div className="page-header">
+          <div>
+            <h1 id="legal-heading">Privacy, General-Wellness Notice &amp; Household Consent</h1>
+            <p className="page-subtitle">
+              Home: <strong>{activeHome?.display_name}</strong>
+            </p>
+          </div>
         </div>
 
-        <div className="actions-grid two-col" style={{ marginTop: "0.75rem" }}>
-          <label>
-            <span className="muted">Consent / Notice Type</span>
-            <select
-              className="field-input"
-              value={consentType}
-              onChange={(e) => setConsentType(e.target.value as ConsentType)}
-            >
-              {CONSENT_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            <span className="muted">Acknowledged By (Role or Name)</span>
-            <input
-              type="text"
-              className="field-input"
-              value={acceptedBy}
-              onChange={(e) => setAcceptedBy(e.target.value)}
-              placeholder="e.g., Resident or Primary Account Holder"
-            />
-          </label>
+        <div className="card">
+          <h2 style={{ marginTop: 0 }}>Mandatory Legal &amp; Privacy Guardrails</h2>
+          <ul style={{ marginBottom: 0 }}>
+            <li>
+              <strong>Video-only (CA Penal Code &sect; 632):</strong> Zero microphone, audio, or
+              two-way talk permissions are ever requested or decoded.
+            </li>
+            <li>
+              <strong>Zero biometrics (CCPA/CPRA &amp; BIPA):</strong> Anonymous 17-point COCO body
+              pose only. Zero facial recognition, voiceprints, or caregiver performance scoring.
+            </li>
+            <li>
+              <strong>Face-blurred alerts &amp; 30-day TTL:</strong> Faces are blurred in memory
+              before incident stills are stored, and frames expire automatically after 30 days.
+            </li>
+            <li>
+              <strong>General-wellness only (Not 911):</strong> HearthGuard alerts designated family
+              contacts and never auto-dials 911.
+            </li>
+          </ul>
         </div>
 
-        <div className="actions-grid" style={{ marginTop: "0.75rem" }}>
-          <button
-            type="button"
-            className="btn btn-ok"
-            onClick={handleSubmit}
-            disabled={submitting}
-          >
-            {submitting ? "Recording Consent..." : "Record Consent Acknowledgement"}
-          </button>
-        </div>
-
+        {error && (
+          <div className="banner banner-danger" role="alert">
+            {error}
+          </div>
+        )}
         {statusMsg && (
-          <p role="status" aria-live="polite" style={{ marginTop: "0.75rem" }}>
+          <div className="banner banner-ok" role="status" aria-live="polite">
             {statusMsg}
-          </p>
+          </div>
         )}
 
-        {consents.length > 0 && (
-          <div style={{ marginTop: "1rem" }}>
-            <h3>Recorded Acknowledgements ({consents.length})</h3>
-            <ul style={{ listStyle: "none", padding: 0, margin: 0 }}>
-              {consents.map((c) => (
-                <li
-                  key={c.consent_id}
-                  style={{ padding: "0.5rem 0", borderBottom: "1px solid #334155" }}
+        {canWrite && (
+          <div className="card">
+            <h2 style={{ marginTop: 0 }}>Record Household Consent or Caregiver Notice</h2>
+            <div className="actions-grid two-col" style={{ marginTop: 0 }}>
+              <label htmlFor="consent-type-select">
+                <span className="muted">Consent / Notice Type</span>
+                <select
+                  id="consent-type-select"
+                  className="field-input"
+                  value={consentType}
+                  onChange={(e) => setConsentType(e.target.value as ConsentType)}
                 >
-                  <strong>{c.consent_type}</strong> ({c.policy_version}) &mdash; {c.accepted_by}
+                  {CONSENT_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label htmlFor="consent-accepted-by">
+                <span className="muted">Acknowledged By (Role or Initials)</span>
+                <input
+                  id="consent-accepted-by"
+                  type="text"
+                  className="field-input"
+                  value={acceptedBy}
+                  onChange={(e) => setAcceptedBy(e.target.value)}
+                  placeholder="e.g. Resident / POA"
+                />
+              </label>
+            </div>
+            <div className="actions-grid">
+              <button
+                type="button"
+                id="record-consent-btn"
+                className="btn btn-primary"
+                onClick={handleSubmit}
+                disabled={submitting}
+              >
+                {submitting ? "Recording..." : "Record Immutable Acknowledgement"}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="card">
+          <h2 style={{ marginTop: 0 }}>Recorded Consent Ledger ({consents.length})</h2>
+          {consents.length === 0 ? (
+            <p className="muted" style={{ margin: 0 }}>
+              No consent acknowledgements recorded for this home yet.
+            </p>
+          ) : (
+            <ul className="clean-list">
+              {consents.map((c) => (
+                <li key={c.consent_id}>
+                  <strong>{c.consent_type}</strong> (v{c.policy_version}) &mdash; Acknowledged by{" "}
+                  <strong>{c.accepted_by}</strong> on{" "}
+                  {new Date(c.accepted_at_ms).toLocaleString([], {
+                    year: "numeric",
+                    month: "short",
+                    day: "numeric",
+                    hour: "numeric",
+                    minute: "2-digit",
+                  })}
                 </li>
               ))}
             </ul>
-          </div>
-        )}
-      </div>
-    </section>
+          )}
+        </div>
+      </section>
+    </AuthenticatedPageGate>
   );
 }

@@ -3,6 +3,7 @@
 from hearthguard_core.db.models import (
     ActivityAlertRow,
     Base,
+    CameraLiveFrameRow,
     CameraRow,
     CaregiverScheduleRow,
     CaregiverVisitRow,
@@ -35,6 +36,7 @@ __all__ = [
     "VISION_NOTIFY_CHANNEL",
     "ActivityAlertRow",
     "Base",
+    "CameraLiveFrameRow",
     "CameraRow",
     "CaregiverScheduleRow",
     "CaregiverVisitRow",

@@ -67,8 +67,13 @@ mypy_path = [
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["cv2", "cv2.*", "onnxruntime", "av", "av.*"]
+module = ["cv2", "cv2.*", "onnxruntime", "av", "av.*", "torch", "torch.*"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["scripts.export_coco_onnx"]
+disallow_subclassing_any = false
+warn_return_any = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

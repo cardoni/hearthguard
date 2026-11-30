@@ -1,4 +1,4 @@
-/** Typed API client for HearthGuard Incident Ack, Family Dashboard, and Zone Editor. */
+/** Typed API client for HearthGuard PWA, Live Ingestion Inspector, Incident Response, and Setup. */
 
 export type AckAction = "i_have_got_it" | "false_alarm" | "called_911";
 
@@ -21,6 +21,30 @@ export interface ZonePolygon {
   points: Point2D[];
 }
 
+export interface SessionPrincipal {
+  role: "super_admin" | "org_admin" | "family_admin" | "family_viewer" | string;
+  org_id: string | null;
+  home_id: string | null;
+  label: string;
+  can_write: boolean;
+}
+
+export interface SessionHomeSummary {
+  home_id: string;
+  org_id: string;
+  display_name: string;
+  timezone: string;
+  camera_count: number;
+  ring_linked: boolean;
+  open_incident_count: number;
+  occupancy_state: string;
+}
+
+export interface AuthSessionResponse {
+  principal: SessionPrincipal;
+  homes: SessionHomeSummary[];
+}
+
 export interface IncidentAckView {
   incident_id: string;
   room_name: string;
@@ -37,6 +61,27 @@ export interface IncidentAckView {
   created_at_ms: number;
   disclaimer: string;
   viewer_contact_name: string;
+}
+
+export interface IncidentListItem {
+  incident_id: string;
+  camera_id: string;
+  room_name: string;
+  down_tier: string;
+  status: string;
+  stood_back_up_at_ms: number | null;
+  ack_action: AckAction | null;
+  acked_by: string | null;
+  acked_channel: string | null;
+  created_at_ms: number;
+}
+
+export interface MediaAuditEntry {
+  audit_id: string;
+  actor: string;
+  action: string;
+  channel: string;
+  viewed_at_ms: number;
 }
 
 export interface AckSubmitResponse {
@@ -80,11 +125,19 @@ export interface CaregiverVisitSummary {
   notes: string | null;
 }
 
+export interface ActivityAlertSummary {
+  alert_id: string;
+  rule_type: string;
+  severity: string;
+  message: string;
+  sent_at_ms: number;
+}
+
 export interface DailyDigestSummary {
   digest_id: string;
   local_date: string;
   summary_text: string;
-  delivered_channels: string[];
+  delivered_channels?: string[];
   sent_at_ms: number;
 }
 
@@ -120,6 +173,118 @@ export interface HomeCostTelemetry {
   budget_utilization_pct: number;
 }
 
+export interface LiveCameraFrame {
+  camera_id: string;
+  camera_state: string;
+  person_count: number;
+  inference_ms: number;
+  source_kind: string;
+  overlay_jpeg_b64: string;
+  updated_at_ms: number;
+}
+
+export interface WorkerHealthSummary {
+  service_name: string;
+  online: boolean;
+  last_heartbeat_ms: number | null;
+  age_sec: number | null;
+  details: Record<string, unknown>;
+}
+
+export interface RingAccountSummary {
+  ring_account_id: string;
+  linking_mode: string;
+  auth_status: string;
+  token_version: number;
+  expires_at_ms: number;
+  last_refresh_at_ms: number;
+  last_error: string | null;
+}
+
+export interface VisionJobItem {
+  job_id: string;
+  camera_id: string;
+  job_type: string;
+  status: string;
+  attempts: number;
+  locked_by: string | null;
+  last_error: string | null;
+  created_at_ms: number;
+  completed_at_ms: number | null;
+  duration_ms: number | null;
+}
+
+export interface WebhookDedupeItem {
+  request_id: string;
+  provider: string;
+  event_type: string;
+  camera_id: string | null;
+  received_at_ms: number;
+}
+
+export interface TelemetryStreamItem {
+  event_id: string;
+  camera_id: string;
+  room_name: string;
+  event_type: string;
+  camera_state: string;
+  down_tier: string;
+  timestamp_ms: number;
+}
+
+export interface HomeLiveIngestionView {
+  home_id: string;
+  display_name: string;
+  last_webhook_received_ms: number | null;
+  ring_accounts: RingAccountSummary[];
+  worker_health: {
+    vision: WorkerHealthSummary;
+    backend: WorkerHealthSummary;
+  };
+  queue_counts: {
+    PENDING: number;
+    PROCESSING: number;
+    DONE: number;
+    FAILED: number;
+    [key: string]: number;
+  };
+  recent_jobs: VisionJobItem[];
+  recent_webhooks: WebhookDedupeItem[];
+  live_frames: LiveCameraFrame[];
+  recent_telemetry: TelemetryStreamItem[];
+}
+
+export interface ContactItem {
+  contact_id: string;
+  display_name: string;
+  phone_e164: string | null;
+  priority_order: number;
+  channels: string[];
+  enabled: boolean;
+}
+
+export interface CaregiverScheduleItem {
+  schedule_id: string;
+  label: string;
+  days_of_week: number[];
+  start_local_hhmm: string;
+  end_local_hhmm: string;
+  late_grace_minutes: number;
+  min_duration_minutes: number;
+  enabled: boolean;
+}
+
+export interface HomeTokenItem {
+  token_id: string;
+  token_prefix: string;
+  role: string;
+  label: string;
+  expires_at_ms: number | null;
+  revoked_at_ms: number | null;
+  last_used_at_ms: number | null;
+  created_at_ms: number;
+}
+
 export type ConsentType =
   | "resident_monitoring"
   | "caregiver_notice"
@@ -137,17 +302,79 @@ export interface ConsentRecordSummary {
 }
 
 export function getApiBaseUrl(): string {
+  if (typeof window !== "undefined") {
+    return "/api/backend";
+  }
   return (process.env.NEXT_PUBLIC_API_BASE_URL?.trim() || "http://localhost:8080").replace(
     /\/+$/,
     ""
   );
 }
 
-function adminHeaders(adminKey: string): HeadersInit {
+function authHeaders(accessToken: string): HeadersInit {
   return {
-    Authorization: `Bearer ${adminKey}`,
+    Authorization: `Bearer ${accessToken}`,
     "Content-Type": "application/json",
   };
+}
+
+async function parseError(res: Response, fallback: string): Promise<string> {
+  try {
+    const data = (await res.json()) as { detail?: string };
+    if (data && typeof data.detail === "string") {
+      return data.detail;
+    }
+  } catch {
+    // ignore JSON parse failure
+  }
+  return `${fallback} (HTTP ${res.status})`;
+}
+
+/** Validate Passkey / Admin Key and auto-discover accessible homes. */
+export async function fetchAuthSession(accessToken: string): Promise<AuthSessionResponse> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/auth/session`, {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(
+      res.status === 401
+        ? "Invalid or expired Passkey / Access Token."
+        : await parseError(res, "Unable to verify session")
+    );
+  }
+  return (await res.json()) as AuthSessionResponse;
+}
+
+export async function createHome(
+  payload: { display_name: string; timezone: string; home_id?: string },
+  accessToken: string
+): Promise<{ home_id: string; display_name: string; timezone: string }> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/homes`, {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to create home"));
+  }
+  return (await res.json()) as { home_id: string; display_name: string; timezone: string };
+}
+
+export async function updateHomeSettings(
+  homeId: string,
+  payload: { display_name: string; timezone: string },
+  accessToken: string
+): Promise<{ home_id: string; display_name: string; timezone: string }> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}`, {
+    method: "PUT",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to update home settings"));
+  }
+  return (await res.json()) as { home_id: string; display_name: string; timezone: string };
 }
 
 /** Read-only GET fetch (never mutates state; safe against SMS link previews). */
@@ -157,8 +384,11 @@ export async function fetchIncidentByToken(token: string): Promise<IncidentAckVi
     cache: "no-store",
   });
   if (!res.ok) {
-    const detail = await res.text();
-    throw new Error(res.status === 401 ? "This alert link has expired or is invalid." : detail);
+    throw new Error(
+      res.status === 401
+        ? "This alert link has expired or is invalid."
+        : await parseError(res, "Unable to load incident")
+    );
   }
   return (await res.json()) as IncidentAckView;
 }
@@ -174,28 +404,42 @@ export async function submitIncidentAck(
     body: JSON.stringify({ action }),
   });
   if (!res.ok) {
-    const detail = await res.text();
-    throw new Error(detail || "Unable to submit acknowledgment.");
+    throw new Error(await parseError(res, "Unable to submit acknowledgment"));
   }
   return (await res.json()) as AckSubmitResponse;
+}
+
+export async function fetchHomeCameras(
+  homeId: string,
+  accessToken: string
+): Promise<CameraSummary[]> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/cameras`, {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to load cameras"));
+  }
+  const data = (await res.json()) as { cameras: CameraSummary[] };
+  return data.cameras;
 }
 
 export async function saveCameraZones(
   homeId: string,
   cameraId: string,
   zones: ZonePolygon[],
-  adminKey: string
+  accessToken: string
 ): Promise<{ zone_count: number }> {
   const res = await fetch(
     `${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/cameras/${encodeURIComponent(cameraId)}/zones`,
     {
       method: "PUT",
-      headers: adminHeaders(adminKey),
+      headers: authHeaders(accessToken),
       body: JSON.stringify({ zones }),
     }
   );
   if (!res.ok) {
-    throw new Error(`Failed to save zones (${res.status})`);
+    throw new Error(await parseError(res, "Failed to save zones"));
   }
   return (await res.json()) as { zone_count: number };
 }
@@ -203,15 +447,15 @@ export async function saveCameraZones(
 export async function setHomeAwayOverride(
   homeId: string,
   untilMs: number | null,
-  adminKey: string
+  accessToken: string
 ): Promise<HomeStateSummary> {
   const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/away`, {
     method: "POST",
-    headers: adminHeaders(adminKey),
+    headers: authHeaders(accessToken),
     body: JSON.stringify({ until_ms: untilMs }),
   });
   if (!res.ok) {
-    throw new Error(`Failed to update Away mode (${res.status})`);
+    throw new Error(await parseError(res, "Failed to update Away mode"));
   }
   return (await res.json()) as HomeStateSummary;
 }
@@ -223,37 +467,403 @@ export async function fetchHomeDashboard(
   state: HomeStateSummary;
   cameras: CameraSummary[];
   visits: CaregiverVisitSummary[];
+  alerts: ActivityAlertSummary[];
+  incidents: IncidentListItem[];
   digests: DailyDigestSummary[];
   entitlement: HomeEntitlementSummary;
   costTelemetry: HomeCostTelemetry;
+  ingestion: HomeLiveIngestionView;
 }> {
-  const h = adminHeaders(accessToken);
+  const h = authHeaders(accessToken);
   const enc = encodeURIComponent(homeId);
-  const [stRes, camRes, visRes, digRes, entRes, costRes] = await Promise.all([
-    fetch(`${getApiBaseUrl()}/v1/homes/${enc}/state`, { headers: h, cache: "no-store" }),
-    fetch(`${getApiBaseUrl()}/v1/homes/${enc}/cameras`, { headers: h, cache: "no-store" }),
-    fetch(`${getApiBaseUrl()}/v1/homes/${enc}/visits`, { headers: h, cache: "no-store" }),
-    fetch(`${getApiBaseUrl()}/v1/homes/${enc}/digests`, { headers: h, cache: "no-store" }),
-    fetch(`${getApiBaseUrl()}/v1/homes/${enc}/entitlement`, { headers: h, cache: "no-store" }),
-    fetch(`${getApiBaseUrl()}/v1/homes/${enc}/cost-telemetry`, { headers: h, cache: "no-store" }),
-  ]);
-  if (!stRes.ok || !camRes.ok || !visRes.ok || !digRes.ok || !entRes.ok || !costRes.ok) {
-    throw new Error("Unauthorized or backend unreachable. Check Home ID and Access Token.");
+  const [stRes, camRes, visRes, alRes, incRes, digRes, entRes, costRes, ingRes] =
+    await Promise.all([
+      fetch(`${getApiBaseUrl()}/v1/homes/${enc}/state`, { headers: h, cache: "no-store" }),
+      fetch(`${getApiBaseUrl()}/v1/homes/${enc}/cameras`, { headers: h, cache: "no-store" }),
+      fetch(`${getApiBaseUrl()}/v1/homes/${enc}/visits`, { headers: h, cache: "no-store" }),
+      fetch(`${getApiBaseUrl()}/v1/homes/${enc}/alerts`, { headers: h, cache: "no-store" }),
+      fetch(`${getApiBaseUrl()}/v1/homes/${enc}/incidents`, { headers: h, cache: "no-store" }),
+      fetch(`${getApiBaseUrl()}/v1/homes/${enc}/digests`, { headers: h, cache: "no-store" }),
+      fetch(`${getApiBaseUrl()}/v1/homes/${enc}/entitlement`, { headers: h, cache: "no-store" }),
+      fetch(`${getApiBaseUrl()}/v1/homes/${enc}/cost-telemetry`, { headers: h, cache: "no-store" }),
+      fetch(`${getApiBaseUrl()}/v1/homes/${enc}/ingestion`, { headers: h, cache: "no-store" }),
+    ]);
+
+  const firstFailed = [stRes, camRes, visRes, alRes, incRes, digRes, entRes, costRes, ingRes].find(
+    (r) => !r.ok
+  );
+  if (firstFailed) {
+    throw new Error(await parseError(firstFailed, "Unable to load home dashboard"));
   }
+
   const state = (await stRes.json()) as HomeStateSummary;
   const camerasJson = (await camRes.json()) as { cameras: CameraSummary[] };
   const visitsJson = (await visRes.json()) as { visits: CaregiverVisitSummary[] };
+  const alertsJson = (await alRes.json()) as { alerts: ActivityAlertSummary[] };
+  const incidentsJson = (await incRes.json()) as { incidents: IncidentListItem[] };
   const digestsJson = (await digRes.json()) as { digests: DailyDigestSummary[] };
   const entitlement = (await entRes.json()) as HomeEntitlementSummary;
   const costTelemetry = (await costRes.json()) as HomeCostTelemetry;
+  const ingestion = (await ingRes.json()) as HomeLiveIngestionView;
+
   return {
     state,
     cameras: camerasJson.cameras,
     visits: visitsJson.visits,
+    alerts: alertsJson.alerts,
+    incidents: incidentsJson.incidents,
     digests: digestsJson.digests,
     entitlement,
     costTelemetry,
+    ingestion,
   };
+}
+
+export async function fetchHomeLiveIngestion(
+  homeId: string,
+  accessToken: string
+): Promise<HomeLiveIngestionView> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/ingestion`, {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to load live ingestion state"));
+  }
+  return (await res.json()) as HomeLiveIngestionView;
+}
+
+export async function probeHomeCameraNow(
+  homeId: string,
+  cameraId: string,
+  accessToken: string
+): Promise<{
+  job_id: string;
+  status: string;
+  camera_id: string;
+  has_live_frame: boolean;
+  live_frame: LiveCameraFrame | null;
+}> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/cameras/${encodeURIComponent(cameraId)}/probe`,
+    {
+      method: "POST",
+      headers: authHeaders(accessToken),
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Camera snapshot probe failed"));
+  }
+  return (await res.json()) as {
+    job_id: string;
+    status: string;
+    camera_id: string;
+    has_live_frame: boolean;
+    live_frame: LiveCameraFrame | null;
+  };
+}
+
+export async function runHomeSimulation(
+  homeId: string,
+  payload: { scenario: "walk_through" | "fall_drill"; camera_id?: string },
+  accessToken: string
+): Promise<{ job_id: string; status: string; camera_id: string; scenario: string }> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/simulate`, {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Pipeline simulation failed"));
+  }
+  return (await res.json()) as {
+    job_id: string;
+    status: string;
+    camera_id: string;
+    scenario: string;
+  };
+}
+
+export async function startHomeRingOAuth(
+  homeId: string,
+  accessToken: string
+): Promise<{ authorize_url: string; state: string }> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/ring/oauth-start`,
+    {
+      method: "POST",
+      headers: authHeaders(accessToken),
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to start Ring OAuth flow"));
+  }
+  return (await res.json()) as { authorize_url: string; state: string };
+}
+
+export async function syncHomeRingDevices(
+  homeId: string,
+  accessToken: string
+): Promise<{ accounts_synced: number; camera_count: number }> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/ring/sync`, {
+    method: "POST",
+    headers: authHeaders(accessToken),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Ring camera sync failed"));
+  }
+  return (await res.json()) as { accounts_synced: number; camera_count: number };
+}
+
+export async function generateHomeDigestNow(
+  homeId: string,
+  accessToken: string
+): Promise<DailyDigestSummary> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/digests/generate`,
+    {
+      method: "POST",
+      headers: authHeaders(accessToken),
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to generate daily digest"));
+  }
+  return (await res.json()) as DailyDigestSummary;
+}
+
+export async function fetchHomeIncidents(
+  homeId: string,
+  accessToken: string
+): Promise<IncidentListItem[]> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/incidents`, {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to load incidents"));
+  }
+  const data = (await res.json()) as { incidents: IncidentListItem[] };
+  return data.incidents;
+}
+
+export async function fetchHomeIncidentDetail(
+  homeId: string,
+  incidentId: string,
+  accessToken: string
+): Promise<IncidentAckView> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/incidents/${encodeURIComponent(incidentId)}`,
+    {
+      headers: authHeaders(accessToken),
+      cache: "no-store",
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to load incident detail"));
+  }
+  return (await res.json()) as IncidentAckView;
+}
+
+export async function fetchIncidentAuditLog(
+  homeId: string,
+  incidentId: string,
+  accessToken: string
+): Promise<MediaAuditEntry[]> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/incidents/${encodeURIComponent(incidentId)}/audit-log`,
+    {
+      headers: authHeaders(accessToken),
+      cache: "no-store",
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to load media audit log"));
+  }
+  const data = (await res.json()) as { entries: MediaAuditEntry[] };
+  return data.entries;
+}
+
+export async function ackHomeIncident(
+  homeId: string,
+  incidentId: string,
+  action: AckAction,
+  accessToken: string
+): Promise<AckSubmitResponse> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/incidents/${encodeURIComponent(incidentId)}/ack`,
+    {
+      method: "POST",
+      headers: authHeaders(accessToken),
+      body: JSON.stringify({ action }),
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to acknowledge incident"));
+  }
+  return (await res.json()) as AckSubmitResponse;
+}
+
+export async function fetchHomeContacts(
+  homeId: string,
+  accessToken: string
+): Promise<ContactItem[]> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/contacts`, {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to load contacts"));
+  }
+  const data = (await res.json()) as { contacts: ContactItem[] };
+  return data.contacts;
+}
+
+export async function upsertHomeContact(
+  homeId: string,
+  payload: {
+    contact_id?: string;
+    display_name: string;
+    phone_e164?: string | null;
+    priority_order: number;
+    channels: string[];
+    quiet_hours_start_local?: string | null;
+    quiet_hours_end_local?: string | null;
+    enabled?: boolean;
+  },
+  accessToken: string
+): Promise<{ contact_id: string }> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/contacts`, {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to save contact"));
+  }
+  return (await res.json()) as { contact_id: string };
+}
+
+export async function deleteHomeContact(
+  homeId: string,
+  contactId: string,
+  accessToken: string
+): Promise<void> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/contacts/${encodeURIComponent(contactId)}`,
+    {
+      method: "DELETE",
+      headers: authHeaders(accessToken),
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to delete contact"));
+  }
+}
+
+export async function fetchHomeSchedules(
+  homeId: string,
+  accessToken: string
+): Promise<CaregiverScheduleItem[]> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/schedules`, {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to load caregiver schedules"));
+  }
+  const data = (await res.json()) as { schedules: CaregiverScheduleItem[] };
+  return data.schedules;
+}
+
+export async function upsertCaregiverSchedule(
+  homeId: string,
+  payload: {
+    schedule_id?: string;
+    label: string;
+    days_of_week: number[];
+    start_local_hhmm: string;
+    end_local_hhmm: string;
+    late_grace_minutes: number;
+    min_duration_minutes: number;
+    enabled?: boolean;
+  },
+  accessToken: string
+): Promise<{ schedule_id: string }> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/schedules`, {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to save caregiver schedule"));
+  }
+  return (await res.json()) as { schedule_id: string };
+}
+
+export async function deleteCaregiverSchedule(
+  homeId: string,
+  scheduleId: string,
+  accessToken: string
+): Promise<void> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/schedules/${encodeURIComponent(scheduleId)}`,
+    {
+      method: "DELETE",
+      headers: authHeaders(accessToken),
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to delete schedule"));
+  }
+}
+
+export async function fetchHomeTokens(
+  homeId: string,
+  accessToken: string
+): Promise<HomeTokenItem[]> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/tokens`, {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to load access passkeys"));
+  }
+  const data = (await res.json()) as { tokens: HomeTokenItem[] };
+  return data.tokens;
+}
+
+export async function createHomeToken(
+  homeId: string,
+  payload: { role: "family_admin" | "family_viewer"; label: string; ttl_days: number },
+  accessToken: string
+): Promise<{ token_id: string; token: string; role: string; label: string }> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/tokens`, {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to create passkey"));
+  }
+  return (await res.json()) as { token_id: string; token: string; role: string; label: string };
+}
+
+export async function revokeHomeToken(
+  homeId: string,
+  tokenId: string,
+  accessToken: string
+): Promise<void> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/tokens/${encodeURIComponent(tokenId)}`,
+    {
+      method: "DELETE",
+      headers: authHeaders(accessToken),
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to revoke passkey"));
+  }
 }
 
 export async function fetchHomeConsents(
@@ -261,11 +871,11 @@ export async function fetchHomeConsents(
   accessToken: string
 ): Promise<ConsentRecordSummary[]> {
   const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/consents`, {
-    headers: adminHeaders(accessToken),
+    headers: authHeaders(accessToken),
     cache: "no-store",
   });
   if (!res.ok) {
-    throw new Error(`Unable to load consent records (${res.status})`);
+    throw new Error(await parseError(res, "Unable to load consent records"));
   }
   const json = (await res.json()) as { consents: ConsentRecordSummary[] };
   return json.consents;
@@ -283,11 +893,11 @@ export async function recordHomeConsent(
 ): Promise<{ consent_id: string }> {
   const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/consent`, {
     method: "POST",
-    headers: adminHeaders(accessToken),
+    headers: authHeaders(accessToken),
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    throw new Error(`Failed to record consent (${res.status})`);
+    throw new Error(await parseError(res, "Failed to record consent"));
   }
   return (await res.json()) as { consent_id: string };
 }

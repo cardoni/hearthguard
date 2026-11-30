@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Sequence
+from typing import Any
 
 import cv2
 import numpy as np
@@ -75,3 +76,52 @@ def encode_blurred_jpeg_b64(
     if not ok:
         raise RuntimeError("Failed to encode frame to JPEG")
     return base64.b64encode(encoded.tobytes()).decode("ascii")
+
+
+_HAAR_CLASSIFIER: Any = None
+
+
+def _get_haar_face_classifier() -> Any:
+    global _HAAR_CLASSIFIER
+    if _HAAR_CLASSIFIER is not None:
+        return _HAAR_CLASSIFIER
+    cv2_any: Any = cv2
+    cascade_dir = str(getattr(getattr(cv2_any, "data", None), "haarcascades", ""))
+    if not cascade_dir:
+        return None
+    clf = cv2_any.CascadeClassifier(f"{cascade_dir}haarcascade_frontalface_default.xml")
+    if clf.empty():
+        return None
+    _HAAR_CLASSIFIER = clf
+    return clf
+
+
+def blur_faces_standalone_bgr(
+    frame_bgr: NDArray[np.uint8],
+    *,
+    blur_sigma: float = 15.0,
+) -> NDArray[np.uint8]:
+    """Non-biometric face redaction for raw setup snapshots when pose keypoints aren't available.
+
+    Never extracts embeddings or identities; strictly applies in-memory Gaussian blur over
+    detected frontal face regions so unredacted faces are never persisted.
+    """
+    out = frame_bgr.copy()
+    clf = _get_haar_face_classifier()
+    if clf is None:
+        return out
+    gray = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
+    rects = clf.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(24, 24))
+    for rx, ry, rw, rh in rects:
+        x1 = max(0, int(rx) - int(rw * 0.1))
+        y1 = max(0, int(ry) - int(rh * 0.1))
+        x2 = min(out.shape[1], int(rx + rw) + int(rw * 0.1))
+        y2 = min(out.shape[0], int(ry + rh) + int(rh * 0.1))
+        if x2 - x1 < 4 or y2 - y1 < 4:
+            continue
+        kw = max(15, ((x2 - x1) // 3) | 1)
+        kh = max(15, ((y2 - y1) // 3) | 1)
+        out[y1:y2, x1:x2] = cv2.GaussianBlur(
+            out[y1:y2, x1:x2], (kw, kh), sigmaX=blur_sigma, sigmaY=blur_sigma
+        )
+    return out

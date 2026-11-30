@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
-import Link from "next/link";
 import type { ReactNode } from "react";
+import { AppShellHeader } from "@/components/AppShellHeader";
+import { AuthProvider } from "@/context/AuthContext";
 import "./globals.css";
 
 const appUrl =
@@ -12,7 +13,7 @@ export const metadata: Metadata = {
   metadataBase: new URL(appUrl),
   applicationName: "HearthGuard",
   title: "HearthGuard — Senior Safety Monitoring",
-  description: "Video-only senior fall detection and family response dashboard.",
+  description: "Video-only senior fall detection, live pose ingestion inspector, and family response dashboard.",
   manifest: "/manifest.json",
   appleWebApp: {
     capable: true,
@@ -53,54 +54,24 @@ export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="en">
       <body>
-        <a href="#main-content" className="skip-link">
-          Skip to main content
-        </a>
-        <header className="site-header" role="banner">
-          <div className="container">
-            <div className="header-inner">
-              <Link href="/" className="brand" style={{ color: "inherit", textDecoration: "none" }}>
-                <img
-                  src="/icons/icon.svg"
-                  alt=""
-                  width={30}
-                  height={30}
-                  className="brand-icon"
-                  aria-hidden="true"
-                />
-                <span>
-                  Hearth<span className="brand-guard">Guard</span>
-                </span>
-              </Link>
-              <span className="privacy-pill" aria-label="Video only, zero audio capture">
-                Video-Only &bull; Faces Blurred
-              </span>
+        <AuthProvider>
+          <a href="#main-content" className="skip-link">
+            Skip to main content
+          </a>
+          <AppShellHeader />
+          <main id="main-content" className="container main-content" role="main">
+            {children}
+          </main>
+          <footer className="site-footer" role="contentinfo">
+            <div className="container">
+              <p style={{ margin: 0 }}>
+                <strong>Important:</strong> HearthGuard is a general-wellness monitoring tool, not a
+                medical device, and <strong>never calls 911 automatically</strong>. Always call
+                emergency services directly if someone may be injured.
+              </p>
             </div>
-            <nav aria-label="Primary navigation" className="nav-links">
-              <Link href="/dashboard" className="nav-link">
-                Dashboard
-              </Link>
-              <Link href="/setup/zones" className="nav-link">
-                Zones
-              </Link>
-              <Link href="/legal" className="nav-link">
-                Privacy &amp; Consent
-              </Link>
-            </nav>
-          </div>
-        </header>
-        <main id="main-content" className="container main-content" role="main">
-          {children}
-        </main>
-        <footer className="site-footer" role="contentinfo">
-          <div className="container">
-            <p>
-              <strong>Important:</strong> HearthGuard is a general-wellness monitoring tool, not a
-              medical device, and <strong>never calls 911 automatically</strong>. Always call
-              emergency services directly if someone may be injured.
-            </p>
-          </div>
-        </footer>
+          </footer>
+        </AuthProvider>
       </body>
     </html>
   );

@@ -6,10 +6,6 @@ on LAN bridges / bespoke edge hardware tomorrow, emitting typed TelemetryEvents.
 
 from __future__ import annotations
 
-import os
-import signal
-import threading
-import time
 from dataclasses import dataclass, field
 
 import structlog
@@ -186,30 +182,10 @@ class VisionPipeline:
 
 
 def _worker_entrypoint() -> None:
-    """Long-lived container entrypoint for Fly.io vision worker (wired to queue in Phase 1)."""
-    stop_event = threading.Event()
+    """Long-lived container entrypoint for Fly.io vision worker (`MultiHomeVisionRuntime`)."""
+    from hearthguard_vision.runtime import run_daemon_from_env
 
-    def _handle_signal(signum: int, _frame: object) -> None:
-        logger.info("hearthguard_vision_worker_stopping", signal=signum)
-        stop_event.set()
-
-    signal.signal(signal.SIGTERM, _handle_signal)
-    signal.signal(signal.SIGINT, _handle_signal)
-
-    heartbeat_interval_sec = float(os.environ.get("VISION_HEARTBEAT_INTERVAL_SEC", "60"))
-    logger.info(
-        "hearthguard_vision_worker_ready",
-        phase=0,
-        status="idle_awaiting_phase1_queue",
-        heartbeat_interval_sec=heartbeat_interval_sec,
-    )
-    while not stop_event.wait(timeout=heartbeat_interval_sec):
-        logger.info(
-            "hearthguard_vision_worker_heartbeat",
-            timestamp_ms=int(time.time() * 1000),
-            status="healthy",
-        )
-    logger.info("hearthguard_vision_worker_stopped")
+    run_daemon_from_env()
 
 
 if __name__ == "__main__":

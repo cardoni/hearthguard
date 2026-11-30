@@ -13,7 +13,7 @@
   {
     "name": "rtmpose-s-coco-256x192",
     "onnx_filename": "rtmpose_s_coco_256x192.onnx",
-    "source_checkpoint_url": "https://download.openmmlab.com/mmpose/v1/projects/rtmpose/rtmpose-s_8xb256-420e_coco-256x192.pth",
+    "source_checkpoint_url": "https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/cspnext-s_udp-coco_pt-in1k_210e-256x192-92dbfc1d_20230123.pth",
     "license_code": "Apache-2.0",
     "dataset": "MS COCO 2017 (CC-BY-4.0)",
     "input_wh": [

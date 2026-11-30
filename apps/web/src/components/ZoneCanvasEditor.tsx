@@ -1,7 +1,18 @@
 "use client";
 
-import { type MouseEvent, useEffect, useRef, useState } from "react";
-import { type Point2D, type ZonePolygon, type ZoneType, saveCameraZones } from "@/lib/api";
+import { type MouseEvent, useCallback, useEffect, useRef, useState } from "react";
+import { AuthenticatedPageGate } from "@/components/AuthGateCard";
+import { useAuth } from "@/context/AuthContext";
+import {
+  type CameraSummary,
+  type Point2D,
+  type ZonePolygon,
+  type ZoneType,
+  fetchHomeCameras,
+  fetchHomeLiveIngestion,
+  probeHomeCameraNow,
+  saveCameraZones,
+} from "@/lib/api";
 
 const ZONE_META: Record<ZoneType, { label: string; color: string; tip: string }> = {
   bed: {
@@ -11,7 +22,7 @@ const ZONE_META: Record<ZoneType, { label: string; color: string; tip: string }>
   },
   couch_chair: {
     label: "Couch / Chair",
-    color: "#a78bfa",
+    color: "#2dd4bf",
     tip: "Outline couches and recliners where resting horizontally is normal.",
   },
   exit_doorway: {
@@ -21,7 +32,7 @@ const ZONE_META: Record<ZoneType, { label: string; color: string; tip: string }>
   },
   bathroom_door: {
     label: "Bathroom Doorway",
-    color: "#f472b6",
+    color: "#fb923c",
     tip: "Draw on the FLOOR threshold leading into the bathroom to drive solo dwell timers.",
   },
   entry_door: {
@@ -32,10 +43,16 @@ const ZONE_META: Record<ZoneType, { label: string; color: string; tip: string }>
 };
 
 export function ZoneCanvasEditor() {
+  const { activeHomeId, activeHome, accessToken, principal, refreshSession } = useAuth();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [homeId, setHomeId] = useState("home_demo");
-  const [cameraId, setCameraId] = useState("cam_living");
-  const [accessToken, setAccessToken] = useState("");
+  const bgImgRef = useRef<HTMLImageElement | null>(null);
+
+  const [cameras, setCameras] = useState<CameraSummary[]>([]);
+  const [cameraId, setCameraId] = useState("");
+  const [customCamId, setCustomCamId] = useState("");
+  const [bgFrameB64, setBgFrameB64] = useState<string | null>(null);
+  const [bgTick, setBgTick] = useState(0);
+
   const [selectedType, setSelectedType] = useState<ZoneType>("bed");
   const [zoneName, setZoneName] = useState("Main Bed");
   const [draftPoints, setDraftPoints] = useState<Point2D[]>([]);
@@ -44,6 +61,82 @@ export function ZoneCanvasEditor() {
   const [zones, setZones] = useState<ZonePolygon[]>([]);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [probing, setProbing] = useState(false);
+
+  const canWrite = Boolean(principal?.can_write);
+  const effectiveCameraId = cameraId === "__custom__" ? customCamId.trim() : cameraId;
+
+  const loadCamerasAndFrames = useCallback(async () => {
+    if (!activeHomeId || !accessToken) return;
+    try {
+      const [cams, ing] = await Promise.all([
+        fetchHomeCameras(activeHomeId, accessToken),
+        fetchHomeLiveIngestion(activeHomeId, accessToken),
+      ]);
+      setCameras(cams);
+      let queryCam: string | null = null;
+      if (typeof window !== "undefined") {
+        queryCam = new URLSearchParams(window.location.search).get("camera");
+      }
+      setCameraId((prev) => {
+        if (prev && (prev === "__custom__" || cams.some((c) => c.camera_id === prev))) {
+          return prev;
+        }
+        if (queryCam && cams.some((c) => c.camera_id === queryCam)) {
+          return queryCam;
+        }
+        return cams[0]?.camera_id ?? "__custom__";
+      });
+
+      const chosenId =
+        queryCam && cams.some((c) => c.camera_id === queryCam)
+          ? queryCam
+          : cams[0]?.camera_id ?? "";
+      const frame = ing.live_frames.find((f) => f.camera_id === chosenId);
+      setBgFrameB64(frame?.overlay_jpeg_b64 ?? null);
+    } catch (err: unknown) {
+      setStatusMsg(err instanceof Error ? err.message : "Failed to load home cameras.");
+    }
+  }, [activeHomeId, accessToken]);
+
+  useEffect(() => {
+    void loadCamerasAndFrames();
+  }, [loadCamerasAndFrames]);
+
+  // Sync zones and background image when switching cameras
+  useEffect(() => {
+    const cam = cameras.find((c) => c.camera_id === cameraId);
+    if (cam) {
+      setZones(cam.zones ?? []);
+      setDraftPoints([]);
+      if (activeHomeId && accessToken) {
+        fetchHomeLiveIngestion(activeHomeId, accessToken)
+          .then((ing) => {
+            const lf = ing.live_frames.find((f) => f.camera_id === cam.camera_id);
+            setBgFrameB64(lf?.overlay_jpeg_b64 ?? null);
+          })
+          .catch(() => {});
+      }
+    } else if (cameraId === "__custom__") {
+      setZones([]);
+      setBgFrameB64(null);
+    }
+  }, [cameraId, cameras, activeHomeId, accessToken]);
+
+  // Decode base64 background image into HTMLImageElement for canvas rendering
+  useEffect(() => {
+    if (!bgFrameB64) {
+      bgImgRef.current = null;
+      setBgTick((t) => t + 1);
+      return;
+    }
+    const img = new Image();
+    img.onload = () => {
+      bgImgRef.current = img;
+      setBgTick((t) => t + 1);
+    };
+    img.src = `data:image/jpeg;base64,${bgFrameB64}`;
+  }, [bgFrameB64]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -55,27 +148,33 @@ export function ZoneCanvasEditor() {
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
 
-    ctx.fillStyle = "#0f172a";
-    ctx.fillRect(0, 0, w, h);
-    ctx.strokeStyle = "#1e293b";
-    ctx.lineWidth = 1;
-    for (let x = 0; x <= w; x += 40) {
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, h);
-      ctx.stroke();
-    }
-    for (let y = 0; y <= h; y += 40) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(w, y);
-      ctx.stroke();
+    if (bgImgRef.current) {
+      ctx.drawImage(bgImgRef.current, 0, 0, w, h);
+      ctx.fillStyle = "rgba(11, 17, 32, 0.22)";
+      ctx.fillRect(0, 0, w, h);
+    } else {
+      ctx.fillStyle = "#0b1324";
+      ctx.fillRect(0, 0, w, h);
+      ctx.strokeStyle = "#1e293b";
+      ctx.lineWidth = 1;
+      for (let x = 0; x <= w; x += 64) {
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, h);
+        ctx.stroke();
+      }
+      for (let y = 0; y <= h; y += 60) {
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+        ctx.stroke();
+      }
     }
 
     for (const z of zones) {
       const first = z.points[0];
       if (!first) continue;
-      const meta = ZONE_META[z.zone_type];
+      const meta = ZONE_META[z.zone_type] ?? ZONE_META.bed;
       ctx.beginPath();
       ctx.moveTo(first.x * w, first.y * h);
       for (let i = 1; i < z.points.length; i++) {
@@ -83,15 +182,17 @@ export function ZoneCanvasEditor() {
         if (pt) ctx.lineTo(pt.x * w, pt.y * h);
       }
       ctx.closePath();
-      ctx.fillStyle = `${meta.color}33`;
+      ctx.fillStyle = `${meta.color}38`;
       ctx.fill();
       ctx.strokeStyle = meta.color;
       ctx.lineWidth = 2.5;
       ctx.stroke();
 
+      ctx.fillStyle = "#0b1120";
+      ctx.fillRect(first.x * w + 4, Math.max(2, first.y * h + 2), 165, 20);
       ctx.fillStyle = "#f8fafc";
-      ctx.font = "bold 13px sans-serif";
-      ctx.fillText(`${z.name} (${z.zone_type})`, first.x * w + 6, Math.max(16, first.y * h + 16));
+      ctx.font = "bold 12px sans-serif";
+      ctx.fillText(`${z.name} (${z.zone_type})`, first.x * w + 8, Math.max(16, first.y * h + 16));
     }
 
     if (draftPoints.length > 0) {
@@ -115,7 +216,7 @@ export function ZoneCanvasEditor() {
         ctx.fill();
       }
     }
-  }, [zones, draftPoints, selectedType]);
+  }, [zones, draftPoints, selectedType, bgTick]);
 
   function handleCanvasClick(event: MouseEvent<HTMLCanvasElement>) {
     const canvas = canvasRef.current;
@@ -145,7 +246,7 @@ export function ZoneCanvasEditor() {
       { x: 0.25, y: 0.85 },
     ];
     setDraftPoints(preset);
-    setStatusMsg("Inserted 4-point center rectangle preset. Select Complete Polygon to add it.");
+    setStatusMsg("Inserted 4-point center rectangle preset. Click Complete Polygon to add it.");
   }
 
   function finishPolygon() {
@@ -161,19 +262,39 @@ export function ZoneCanvasEditor() {
     };
     setZones((prev) => [...prev, newZone]);
     setDraftPoints([]);
-    setStatusMsg(`Added '${newZone.name}' (${newZone.zone_type}).`);
+    setStatusMsg(`Added '${newZone.name}' (${newZone.zone_type}). Click Save Zones below to persist.`);
+  }
+
+  async function handleProbeSnapshot() {
+    if (!activeHomeId || !accessToken || !effectiveCameraId) return;
+    setProbing(true);
+    setStatusMsg(null);
+    try {
+      const res = await probeHomeCameraNow(activeHomeId, effectiveCameraId, accessToken);
+      if (res.live_frame) {
+        setBgFrameB64(res.live_frame.overlay_jpeg_b64);
+        setStatusMsg("Loaded fresh face-blurred camera view onto canvas.");
+      } else {
+        setStatusMsg(`Snapshot probe finished (${res.status}), no fresh image returned by camera.`);
+      }
+    } catch (err: unknown) {
+      setStatusMsg(err instanceof Error ? err.message : "Failed to fetch camera snapshot.");
+    } finally {
+      setProbing(false);
+    }
   }
 
   async function handleSaveAll() {
-    if (!accessToken.trim()) {
-      setStatusMsg("Enter your Home Access Token or Admin API Key to save zones.");
+    if (!activeHomeId || !accessToken || !effectiveCameraId) {
+      setStatusMsg("Select or enter a Camera ID before saving zones.");
       return;
     }
     setSaving(true);
     setStatusMsg(null);
     try {
-      const res = await saveCameraZones(homeId.trim(), cameraId.trim(), zones, accessToken.trim());
-      setStatusMsg(`Saved ${res.zone_count} zone(s) for ${cameraId}.`);
+      const res = await saveCameraZones(activeHomeId, effectiveCameraId, zones, accessToken);
+      setStatusMsg(`Saved ${res.zone_count} zone(s) for ${effectiveCameraId}.`);
+      await Promise.all([loadCamerasAndFrames(), refreshSession()]);
     } catch (err: unknown) {
       setStatusMsg(err instanceof Error ? err.message : "Unable to save zones.");
     } finally {
@@ -182,204 +303,264 @@ export function ZoneCanvasEditor() {
   }
 
   return (
-    <section aria-labelledby="zones-heading">
-      <div className="card">
-        <h1 id="zones-heading" style={{ marginTop: 0 }}>
-          Camera Zone Editor (Perspective-Safe Setup)
-        </h1>
-        <p className="muted">
-          Everything outside drawn polygons defaults to <strong>floor</strong>. Doorway zones are
-          always tested against the resident&apos;s ankle/ground-contact point — never hips.
-        </p>
-
-        <div className="actions-grid two-col">
-          <label>
-            <span className="muted">Home ID</span>
-            <input
-              type="text"
-              className="field-input"
-              value={homeId}
-              onChange={(e) => setHomeId(e.target.value)}
-            />
-          </label>
-          <label>
-            <span className="muted">Camera ID</span>
-            <input
-              type="text"
-              className="field-input"
-              value={cameraId}
-              onChange={(e) => setCameraId(e.target.value)}
-            />
-          </label>
-        </div>
-
-        <div className="actions-grid two-col" style={{ marginTop: "0.75rem" }}>
-          <label>
-            <span className="muted">Zone Type</span>
-            <select
-              className="field-input"
-              value={selectedType}
-              onChange={(e) => {
-                const next = e.target.value as ZoneType;
-                setSelectedType(next);
-                setZoneName(ZONE_META[next].label);
-              }}
+    <AuthenticatedPageGate
+      pageTitle="Camera Zone Editor"
+      pageDescription="Outline beds, couches, and floor doorway thresholds directly over your face-blurred camera view."
+    >
+      <section aria-labelledby="zones-heading">
+        <div className="page-header">
+          <div>
+            <h1 id="zones-heading">Camera Zone Editor (Perspective-Safe Setup)</h1>
+            <p className="page-subtitle">
+              Home: <strong>{activeHome?.display_name}</strong> &bull; Doorways are tested strictly
+              against ankle/ground-contact points (never hips)
+            </p>
+          </div>
+          {canWrite && cameraId !== "__custom__" && effectiveCameraId && (
+            <button
+              type="button"
+              id="zones-probe-snapshot-btn"
+              className="btn btn-secondary btn-sm"
+              onClick={handleProbeSnapshot}
+              disabled={probing}
             >
-              {(Object.keys(ZONE_META) as ZoneType[]).map((zt) => (
-                <option key={zt} value={zt}>
-                  {ZONE_META[zt].label} ({zt})
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            <span className="muted">Zone Label</span>
-            <input
-              type="text"
-              className="field-input"
-              value={zoneName}
-              onChange={(e) => setZoneName(e.target.value)}
-            />
-          </label>
+              {probing ? "Capturing..." : "Capture Fresh Camera Snapshot"}
+            </button>
+          )}
         </div>
 
-        <p className="muted" style={{ marginTop: "0.75rem" }}>
-          <strong>Tip:</strong> {ZONE_META[selectedType].tip}
-        </p>
-
-        <canvas
-          ref={canvasRef}
-          width={640}
-          height={360}
-          onClick={handleCanvasClick}
-          aria-label="Interactive camera zone drawing canvas. Click to place polygon vertices, or use the keyboard coordinate controls below."
-          style={{
-            width: "100%",
-            height: "auto",
-            borderRadius: 10,
-            border: "2px solid #334155",
-            cursor: "crosshair",
-            display: "block",
-          }}
-        />
-
-        <fieldset
-          style={{
-            border: "1px solid #334155",
-            borderRadius: 10,
-            padding: "0.75rem",
-            marginTop: "0.75rem",
-          }}
-        >
-          <legend className="muted">Keyboard-Accessible Point Controls (WCAG 2.2 AA)</legend>
-          <div className="actions-grid two-col" style={{ marginTop: "0.25rem" }}>
-            <label>
-              <span className="muted">Normalized X (0.0 – 1.0)</span>
-              <input
-                type="number"
-                step="0.05"
-                min="0"
-                max="1"
+        <div className="card">
+          <div className="actions-grid two-col" style={{ marginTop: 0 }}>
+            <label htmlFor="zone-camera-select">
+              <span className="muted">Target Camera</span>
+              <select
+                id="zone-camera-select"
                 className="field-input"
-                value={kbdX}
-                onChange={(e) => setKbdX(e.target.value)}
-              />
-            </label>
-            <label>
-              <span className="muted">Normalized Y (0.0 – 1.0)</span>
-              <input
-                type="number"
-                step="0.05"
-                min="0"
-                max="1"
-                className="field-input"
-                value={kbdY}
-                onChange={(e) => setKbdY(e.target.value)}
-              />
-            </label>
-          </div>
-          <div className="actions-grid two-col">
-            <button type="button" className="btn btn-secondary" onClick={addKeyboardPoint}>
-              Add Keyboard Point
-            </button>
-            <button type="button" className="btn btn-secondary" onClick={insertPresetRectangle}>
-              Insert Center Box Preset
-            </button>
-          </div>
-        </fieldset>
-
-        <div className="actions-grid two-col" style={{ marginTop: "0.75rem" }}>
-          <button type="button" className="btn btn-primary" onClick={finishPolygon}>
-            Complete Polygon ({draftPoints.length} pts)
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={() => setDraftPoints((prev) => prev.slice(0, -1))}
-            disabled={draftPoints.length === 0}
-          >
-            Undo Last Point
-          </button>
-        </div>
-      </div>
-
-      <div className="card">
-        <h2 style={{ marginTop: 0 }}>Configured Zones ({zones.length})</h2>
-        {zones.length === 0 ? (
-          <p className="muted">No zones added yet. Add 3+ points above to create one.</p>
-        ) : (
-          <ul style={{ listStyle: "none", padding: 0, margin: 0 }}>
-            {zones.map((z) => (
-              <li
-                key={z.zone_id}
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: "0.75rem",
-                  padding: "0.5rem 0",
-                  borderBottom: "1px solid #334155",
-                }}
+                value={cameraId}
+                onChange={(e) => setCameraId(e.target.value)}
               >
-                <span>
-                  <strong>{z.name}</strong> (<code>{z.zone_type}</code>, {z.points.length} pts)
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-danger"
-                  style={{ minHeight: 44, padding: "0.45rem 0.9rem" }}
-                  onClick={() => setZones((prev) => prev.filter((item) => item.zone_id !== z.zone_id))}
+                {cameras.map((c) => (
+                  <option key={c.camera_id} value={c.camera_id}>
+                    {c.room_name} ({c.camera_id}) — {c.zones.length} zone(s)
+                  </option>
+                ))}
+                <option value="__custom__">+ Register New / Manual Camera ID...</option>
+              </select>
+            </label>
+
+            {cameraId === "__custom__" ? (
+              <label htmlFor="zone-custom-camera-id">
+                <span className="muted">New Camera ID</span>
+                <input
+                  id="zone-custom-camera-id"
+                  type="text"
+                  className="field-input"
+                  value={customCamId}
+                  onChange={(e) => setCustomCamId(e.target.value)}
+                  placeholder="e.g. cam_living_room"
+                />
+              </label>
+            ) : (
+              <label htmlFor="zone-type-select">
+                <span className="muted">Zone Type</span>
+                <select
+                  id="zone-type-select"
+                  className="field-input"
+                  value={selectedType}
+                  onChange={(e) => {
+                    const next = e.target.value as ZoneType;
+                    setSelectedType(next);
+                    setZoneName(ZONE_META[next].label);
+                  }}
                 >
-                  Remove
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
+                  {(Object.keys(ZONE_META) as ZoneType[]).map((zt) => (
+                    <option key={zt} value={zt}>
+                      {ZONE_META[zt].label} ({zt})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+          </div>
 
-        <label style={{ display: "block", marginTop: "1rem" }}>
-          <span className="muted">Home Access Token or Admin Key (kept in memory only)</span>
-          <input
-            type="password"
-            className="field-input"
-            value={accessToken}
-            onChange={(e) => setAccessToken(e.target.value)}
-            placeholder="Bearer hg_home_... or Admin Key"
+          <div className="actions-grid two-col">
+            {cameraId === "__custom__" && (
+              <label htmlFor="zone-type-select-custom">
+                <span className="muted">Zone Type</span>
+                <select
+                  id="zone-type-select-custom"
+                  className="field-input"
+                  value={selectedType}
+                  onChange={(e) => {
+                    const next = e.target.value as ZoneType;
+                    setSelectedType(next);
+                    setZoneName(ZONE_META[next].label);
+                  }}
+                >
+                  {(Object.keys(ZONE_META) as ZoneType[]).map((zt) => (
+                    <option key={zt} value={zt}>
+                      {ZONE_META[zt].label} ({zt})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <label htmlFor="zone-label-input">
+              <span className="muted">Zone Label</span>
+              <input
+                id="zone-label-input"
+                type="text"
+                className="field-input"
+                value={zoneName}
+                onChange={(e) => setZoneName(e.target.value)}
+              />
+            </label>
+          </div>
+
+          <p className="muted" style={{ marginTop: "0.75rem" }}>
+            <strong>Tip:</strong> {ZONE_META[selectedType].tip}
+          </p>
+
+          <canvas
+            ref={canvasRef}
+            width={640}
+            height={360}
+            onClick={handleCanvasClick}
+            aria-label="Interactive camera zone drawing canvas. Click to place polygon vertices, or use the keyboard coordinate controls below."
+            style={{
+              width: "100%",
+              height: "auto",
+              borderRadius: 10,
+              border: "2px solid #2e405e",
+              cursor: "crosshair",
+              display: "block",
+            }}
           />
-        </label>
 
-        <div className="actions-grid" style={{ marginTop: "0.75rem" }}>
-          <button type="button" className="btn btn-ok" onClick={handleSaveAll} disabled={saving}>
-            {saving ? "Saving Zones..." : "Save Zones to Backend"}
-          </button>
+          <fieldset
+            style={{
+              border: "1px solid #2e405e",
+              borderRadius: 10,
+              padding: "0.75rem",
+              marginTop: "0.75rem",
+            }}
+          >
+            <legend className="muted">Keyboard-Accessible Point Controls (WCAG 2.2 AA)</legend>
+            <div className="actions-grid two-col" style={{ marginTop: "0.25rem" }}>
+              <label htmlFor="kbd-x">
+                <span className="muted">Normalized X (0.0 – 1.0)</span>
+                <input
+                  id="kbd-x"
+                  type="number"
+                  step="0.05"
+                  min="0"
+                  max="1"
+                  className="field-input"
+                  value={kbdX}
+                  onChange={(e) => setKbdX(e.target.value)}
+                />
+              </label>
+              <label htmlFor="kbd-y">
+                <span className="muted">Normalized Y (0.0 – 1.0)</span>
+                <input
+                  id="kbd-y"
+                  type="number"
+                  step="0.05"
+                  min="0"
+                  max="1"
+                  className="field-input"
+                  value={kbdY}
+                  onChange={(e) => setKbdY(e.target.value)}
+                />
+              </label>
+            </div>
+            <div className="actions-grid two-col">
+              <button type="button" className="btn btn-secondary btn-sm" onClick={addKeyboardPoint}>
+                Add Keyboard Point
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={insertPresetRectangle}
+              >
+                Insert Center Box Preset
+              </button>
+            </div>
+          </fieldset>
+
+          <div className="actions-grid two-col" style={{ marginTop: "0.75rem" }}>
+            <button type="button" className="btn btn-primary" onClick={finishPolygon}>
+              Complete Polygon ({draftPoints.length} pts)
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setDraftPoints((prev) => prev.slice(0, -1))}
+              disabled={draftPoints.length === 0}
+            >
+              Undo Last Point
+            </button>
+          </div>
         </div>
 
-        {statusMsg && (
-          <p role="status" aria-live="polite" style={{ marginTop: "0.75rem" }}>
-            {statusMsg}
-          </p>
-        )}
-      </div>
-    </section>
+        <div className="card">
+          <div className="card-header-row">
+            <h2>Configured Zones ({zones.length})</h2>
+            {canWrite && (
+              <button
+                type="button"
+                id="save-zones-btn"
+                className="btn btn-ok btn-sm"
+                onClick={handleSaveAll}
+                disabled={saving}
+              >
+                {saving ? "Saving Zones..." : "Save Zones to Camera"}
+              </button>
+            )}
+          </div>
+
+          {zones.length === 0 ? (
+            <p className="muted" style={{ margin: 0 }}>
+              No zones drawn yet. Everything outside drawn polygons defaults to open floor.
+            </p>
+          ) : (
+            <ul className="clean-list">
+              {zones.map((z) => (
+                <li
+                  key={z.zone_id}
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: "0.75rem",
+                  }}
+                >
+                  <span>
+                    <strong>{z.name}</strong> (<code>{z.zone_type}</code>, {z.points.length} pts)
+                  </span>
+                  {canWrite && (
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      onClick={() =>
+                        setZones((prev) => prev.filter((item) => item.zone_id !== z.zone_id))
+                      }
+                    >
+                      Remove
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {statusMsg && (
+            <div className="banner banner-ok" role="status" aria-live="polite" style={{ marginTop: "0.85rem", marginBottom: 0 }}>
+              {statusMsg}
+            </div>
+          )}
+        </div>
+      </section>
+    </AuthenticatedPageGate>
   );
 }

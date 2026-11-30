@@ -8,6 +8,8 @@ primary_region = "sjc"
 
 [env]
   HEARTHGUARD_ENV = "staging"
+  HEARTHGUARD_MODELS_DIR = "/app/models"
+  HEARTHGUARD_ENABLE_HISTORY_POLLER = "true"
   LOG_LEVEL = "INFO"
   OMP_NUM_THREADS = "2"
   ORT_INTRA_OP_NUM_THREADS = "2"

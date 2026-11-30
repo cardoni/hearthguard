@@ -11,6 +11,7 @@ primary_region = "sjc"
 
 [env]
   HEARTHGUARD_ENV = "staging"
+  HEARTHGUARD_PUBLIC_WEB_URL = "https://hearthguard.fly.dev"
   LOG_LEVEL = "INFO"
 
 [http_service]
