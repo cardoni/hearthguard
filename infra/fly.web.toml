@@ -1,0 +1,33 @@
+# Fly.io deployment config for HearthGuard Public Web & Incident Response PWA (Next.js)
+# Deploy remotely without local Docker load:
+#   make fly-deploy-web NEXT_PUBLIC_APP_URL=https://hearthguard.fly.dev NEXT_PUBLIC_API_BASE_URL=https://<backend-host>
+app = "hearthguard"
+primary_region = "sjc"
+
+[build]
+  dockerfile = "Dockerfile.web"
+
+[env]
+  NODE_ENV = "production"
+  PORT = "3000"
+  HOSTNAME = "0.0.0.0"
+  NEXT_TELEMETRY_DISABLED = "1"
+
+[http_service]
+  internal_port = 3000
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "15s"
+    method = "GET"
+    timeout = "3s"
+    path = "/api/healthz"
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 1
+  memory_mb = 512

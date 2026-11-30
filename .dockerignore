@@ -12,3 +12,6 @@ models/*.pth
 .env
 .env.*
 .DS_Store
+apps/web/node_modules/
+apps/web/.next/
+apps/web/out/

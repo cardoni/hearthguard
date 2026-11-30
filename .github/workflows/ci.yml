@@ -45,7 +45,7 @@ jobs:
             eval/reports/eval_report.json
 
   docker-build-check:
-    name: Verify Cloud Container Builds (Backend & Vision)
+    name: Verify Cloud Container Builds (Backend, Vision & Web)
     runs-on: ubuntu-latest
     needs: verify-and-eval
     steps:
@@ -69,6 +69,15 @@ jobs:
         with:
           context: .
           file: infra/Dockerfile.vision
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build web PWA container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/Dockerfile.web
           push: false
           cache-from: type=gha
           cache-to: type=gha,mode=max

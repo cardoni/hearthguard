@@ -1,4 +1,4 @@
-.PHONY: sync lint format typecheck test eval ci fetch-models migrate fly-deploy-backend fly-deploy-vision
+.PHONY: sync lint format typecheck test eval ci fetch-models migrate fly-deploy-backend fly-deploy-vision fly-deploy-web
 
 UV ?= uv
 
@@ -35,3 +35,8 @@ fly-deploy-backend:
 
 fly-deploy-vision:
 	flyctl deploy . --remote-only --depot=false --ha=false --config infra/fly.vision.toml --dockerfile infra/Dockerfile.vision
+
+fly-deploy-web:
+	flyctl deploy . --remote-only --depot=false --ha=false --config infra/fly.web.toml --dockerfile infra/Dockerfile.web \
+		$(if $(NEXT_PUBLIC_APP_URL),--build-arg NEXT_PUBLIC_APP_URL=$(NEXT_PUBLIC_APP_URL),) \
+		$(if $(NEXT_PUBLIC_API_BASE_URL),--build-arg NEXT_PUBLIC_API_BASE_URL=$(NEXT_PUBLIC_API_BASE_URL),)

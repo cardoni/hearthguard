@@ -20,6 +20,7 @@
   ```bash
   make fly-deploy-backend
   make fly-deploy-vision
+  make fly-deploy-web NEXT_PUBLIC_APP_URL=https://hearthguard.fly.dev NEXT_PUBLIC_API_BASE_URL=https://<your-backend-host>
   ```
 
 ## Local Quickstart

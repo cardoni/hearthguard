@@ -4,8 +4,8 @@ import type { ReactNode } from "react";
 import "./globals.css";
 
 const appUrl =
-  process.env.NEXT_PUBLIC_APP_URL ??
-  process.env.HEARTHGUARD_PUBLIC_WEB_URL ??
+  process.env.NEXT_PUBLIC_APP_URL?.trim() ||
+  process.env.HEARTHGUARD_PUBLIC_WEB_URL?.trim() ||
   "http://localhost:3000";
 
 export const metadata: Metadata = {
