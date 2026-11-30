@@ -571,4 +571,14 @@ async def test_consent_ledger_certify_preflight_and_model_hygiene(tmp_path: Path
     bench_report = benchmark_onnx_if_present(tmp_path)
     assert bench_report["benchmarked"] is False
 
+    # Fly Managed Postgres + PgBouncer asyncpg URL translation check
+    from hearthguard_core.db.session import prepare_async_database_config
+
+    clean_url, connect_args = prepare_async_database_config(
+        "postgres://u:p@pg.internal:5432/hearthguard?sslmode=require&channel_binding=require"
+    )
+    assert clean_url == "postgresql+asyncpg://u:p@pg.internal:5432/hearthguard"
+    assert connect_args["ssl"] == "require"
+    assert connect_args["statement_cache_size"] == 0
+
     await db.dispose()

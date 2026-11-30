@@ -25,7 +25,11 @@ from hearthguard_core.db.models import (
     WebhookDedupeRow,
 )
 from hearthguard_core.db.queue import VISION_NOTIFY_CHANNEL, DurableJobQueue
-from hearthguard_core.db.session import DatabaseManager, normalize_async_database_url
+from hearthguard_core.db.session import (
+    DatabaseManager,
+    normalize_async_database_url,
+    prepare_async_database_config,
+)
 
 __all__ = [
     "VISION_NOTIFY_CHANNEL",
@@ -54,4 +58,5 @@ __all__ = [
     "VisionJobRow",
     "WebhookDedupeRow",
     "normalize_async_database_url",
+    "prepare_async_database_config",
 ]

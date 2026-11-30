@@ -30,7 +30,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Res
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from hearthguard_backend.ack_tokens import AckTokenError, AckTokenSigner
 from hearthguard_backend.billing import (
@@ -491,7 +491,8 @@ def create_app(
     async def _ensure_schema() -> None:
         nonlocal schema_ready
         if auto_create_schema and not schema_ready:
-            await active_db.create_schema()
+            if not active_db.is_postgres:
+                await active_db.create_schema()
             schema_ready = True
 
     @asynccontextmanager
@@ -545,6 +546,8 @@ def create_app(
     @app.get("/readyz")
     async def readyz() -> dict[str, Any]:
         await _ensure_schema()
+        async with active_db.session() as session:
+            await session.execute(text("SELECT 1"))
         return {"status": "ready", "db": "postgres" if active_db.is_postgres else "sqlite"}
 
     @app.post("/webhooks/ring", status_code=status.HTTP_200_OK)

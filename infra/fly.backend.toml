@@ -6,6 +6,9 @@ primary_region = "sjc"
 [build]
   dockerfile = "Dockerfile.backend"
 
+[deploy]
+  release_command = "alembic upgrade head"
+
 [env]
   HEARTHGUARD_ENV = "staging"
   LOG_LEVEL = "INFO"
