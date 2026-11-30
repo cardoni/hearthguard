@@ -1,0 +1,74 @@
+name: HearthGuard Cloud CI & Eval
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  verify-and-eval:
+    name: Lint, Typecheck, Test & Replay Eval (Ubuntu x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12 & sync workspace
+        run: uv sync --python 3.12
+
+      - name: Ruff lint & format check
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Strict mypy type check
+        run: uv run mypy packages/core/src packages/ring_client/src apps/vision/src apps/backend/src eval scripts tests
+
+      - name: Run unit & replay tests
+        run: uv run pytest -v
+
+      - name: Run deterministic replay eval report
+        run: uv run python -m eval.cli --out-dir eval/reports
+
+      - name: Upload eval report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hearthguard-eval-report
+          path: |
+            eval/reports/eval_report.md
+            eval/reports/eval_report.json
+
+  docker-build-check:
+    name: Verify Cloud Container Builds (Backend & Vision)
+    runs-on: ubuntu-latest
+    needs: verify-and-eval
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build backend container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/Dockerfile.backend
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build vision worker container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/Dockerfile.vision
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

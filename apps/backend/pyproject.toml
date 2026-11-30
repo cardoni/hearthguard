@@ -1,0 +1,20 @@
+[project]
+name = "hearthguard-backend"
+version = "0.1.0"
+description = "HearthGuard FastAPI backend: Ring HMAC webhook ingest, ADR-005 telemetry intake, and Phase 1-3 services"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fastapi>=0.115.0",
+    "hearthguard-core",
+    "hearthguard-ring-client",
+    "pydantic>=2.9.0,<3.0.0",
+    "structlog>=24.4.0",
+    "uvicorn[standard]>=0.32.0",
+]
+
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hearthguard_backend"]

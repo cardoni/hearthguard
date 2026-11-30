@@ -1,0 +1,19 @@
+# Fly.io deployment config for HearthGuard Stateful Vision Worker (ONNX + RTSPS/PyAV)
+# Deploy remotely without local Docker load: `make fly-deploy-vision`
+app = "hearthguard-vision"
+primary_region = "sjc"
+
+[build]
+  dockerfile = "Dockerfile.vision"
+
+[env]
+  HEARTHGUARD_ENV = "staging"
+  LOG_LEVEL = "INFO"
+  OMP_NUM_THREADS = "2"
+  ORT_INTRA_OP_NUM_THREADS = "2"
+
+# Stateful worker: never auto-stop (maintains live RTSPS streams and WATCH timers)
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 2
+  memory_mb = 1024

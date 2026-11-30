@@ -1,0 +1,20 @@
+[project]
+name = "hearthguard-ring-client"
+version = "0.1.0"
+description = "Universal FrameSource/CameraSource protocols, video-only MP4 replay adapter, and Ring Partner API client"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "av>=13.0.0",
+    "hearthguard-core",
+    "httpx>=0.27.2",
+    "numpy>=2.0.0,<3.0.0",
+    "pydantic>=2.9.0,<3.0.0",
+    "structlog>=24.4.0",
+]
+
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hearthguard_ring_client"]

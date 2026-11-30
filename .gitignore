@@ -1,0 +1,26 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Local secrets & env
+.env
+.env.*
+!.env.example
+
+# Models & local video fixtures (never commit private camera clips or large weights)
+models/*.onnx
+models/*.pth
+eval/datasets/private/
+eval/datasets/public/
+eval/reports/*.json
+eval/reports/*.md
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

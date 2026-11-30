@@ -1,0 +1,24 @@
+[
+  {
+    "name": "rtmdet-tiny-coco-640",
+    "onnx_filename": "rtmdet_tiny_coco_640.onnx",
+    "source_checkpoint_url": "https://download.openmmlab.com/mmdetection/v3.0/rtmdet/rtmdet_tiny_8xb32-300e_coco/rtmdet_tiny_8xb32-300e_coco_20220902_112414-78e30dcc.pth",
+    "license_code": "Apache-2.0",
+    "dataset": "MS COCO 2017 (CC-BY-4.0)",
+    "input_wh": [
+      640,
+      640
+    ]
+  },
+  {
+    "name": "rtmpose-s-coco-256x192",
+    "onnx_filename": "rtmpose_s_coco_256x192.onnx",
+    "source_checkpoint_url": "https://download.openmmlab.com/mmpose/v1/projects/rtmpose/rtmpose-s_8xb256-420e_coco-256x192.pth",
+    "license_code": "Apache-2.0",
+    "dataset": "MS COCO 2017 (CC-BY-4.0)",
+    "input_wh": [
+      192,
+      256
+    ]
+  }
+]

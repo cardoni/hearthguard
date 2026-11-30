@@ -1,0 +1,35 @@
+# HearthGuard
+
+**Video-only senior-safety monitoring platform** — starting on the official Ring Partner API and architected for multi-vendor cloud cameras, local LAN cameras (RTSP/ONVIF), and future zero-touch pre-provisioned edge hardware.
+
+## Core Design Principles
+
+- **Catch the "long lie," not just motion clips:** Uses live stream + active room `WATCH` monitoring and two-tier `DOWN_STATE` detection (fast open-floor collapse + sustained/ambiguous floor persistence + blind-spot disappearance tracking).
+- **Perspective-safe 2D geometry:** Anchors zone polygons on ankle/ground-contact points (never hips), learns a per-camera 2D perspective scale and radial wide-angle vertical field, and decouples `DOWN_STATE` timers from track-ID flicker via spatial floor clusters.
+- **Privacy & legal guardrails:** Video-only (zero audio decode/capture under CA Penal Code §632), zero facial recognition (CCPA/CPRA/BIPA), face-blurred incident-only retention (30-day default), FDA general-wellness framing (never auto-calling 911).
+- **Vendor-agnostic & edge-ready (ADR-005):** `FrameSource` -> `VisionPipeline` (Apache-2.0 COCO-only ONNX `RTMDet-tiny` + `RTMPose-s`) -> `TelemetryEvent` API -> `Backend`.
+
+## Cloud-First Workflow (Minimal Local CPU)
+
+- **Cloud CI & Evals:** Push to GitHub to run `ruff`, `mypy --strict`, `pytest`, `make eval`, and Docker container builds on GitHub Actions Linux runners (`.github/workflows/ci.yml`).
+- **Cloud Runtime Workers (Fly.io):** Deploy stateless/stateful containers using Fly's remote Docker builders (no local Docker builds required):
+  ```bash
+  make fly-deploy-backend
+  make fly-deploy-vision
+  ```
+
+## Local Quickstart
+
+```bash
+make sync       # Installs Python 3.12 + workspace deps via uv
+make ci         # Runs lint, strict mypy, pytest, and `make eval`
+make eval       # Generates eval/reports/eval_report.md and eval_report.json
+```
+
+## Architecture Decision Records
+
+- [ADR-001](docs/adr/ADR-001-unified-python-backend.md): Unified Python 3.12 Backend + Postgres Queue
+- [ADR-002](docs/adr/ADR-002-onnx-rtmdet-rtmpose-bytetrack.md): COCO-only ONNX `RTMDet-tiny` + `RTMPose-s` + `dt`-aware ByteTrack
+- [ADR-003](docs/adr/ADR-003-rtsps-pyav-primary.md): `RTSPS` via `PyAV` Primary, `WHEP` via `aiortc` Fallback (Video-Only)
+- [ADR-004](docs/adr/ADR-004-dual-mode-auth-billing.md): Dual-Mode OAuth Linking, Advisory-Locked Token Rotation & Billing Strategy
+- [ADR-005](docs/adr/ADR-005-vendor-agnostic-edge-boundary.md): Vendor-Agnostic & Edge-Ready `TelemetryEvent` Boundary

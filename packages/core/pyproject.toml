@@ -1,0 +1,19 @@
+[project]
+name = "hearthguard-core"
+version = "0.1.0"
+description = "Core schemas, configuration, deterministic clocks, and privacy helpers for HearthGuard"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=2.0.0,<3.0.0",
+    "opencv-python-headless>=4.10.0",
+    "pydantic>=2.9.0,<3.0.0",
+    "pydantic-settings>=2.6.0,<3.0.0",
+    "structlog>=24.4.0",
+]
+
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hearthguard_core"]

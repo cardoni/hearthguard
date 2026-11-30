@@ -1,0 +1,78 @@
+[project]
+name = "hearthguard-workspace"
+version = "0.1.0"
+description = "HearthGuard senior-safety video monitoring platform (Ring Partner API + edge-ready CV)"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "hearthguard-core",
+    "hearthguard-ring-client",
+    "hearthguard-vision",
+    "hearthguard-backend",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.27.2",
+    "mypy>=1.13.0",
+    "pytest>=8.3.3",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.8.0",
+]
+
+[tool.uv.workspace]
+members = [
+    "packages/core",
+    "packages/ring_client",
+    "apps/vision",
+    "apps/backend",
+]
+
+[tool.uv.sources]
+hearthguard-core = { workspace = true }
+hearthguard-ring-client = { workspace = true }
+hearthguard-vision = { workspace = true }
+hearthguard-backend = { workspace = true }
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = [
+    "packages/core/src",
+    "packages/ring_client/src",
+    "apps/vision/src",
+    "apps/backend/src",
+    "eval",
+    "scripts",
+    "tests",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "UP", "B", "SIM", "RUF"]
+ignore = ["B008", "E501"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+mypy_path = [
+    "packages/core/src",
+    "packages/ring_client/src",
+    "apps/vision/src",
+    "apps/backend/src",
+    ".",
+]
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["cv2", "cv2.*", "onnxruntime", "av", "av.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q"
