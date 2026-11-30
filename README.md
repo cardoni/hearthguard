@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="docs/assets/hearthguard-icon.svg" alt="HearthGuard logo" width="72" height="72" />
+</p>
+
 # HearthGuard
 
 **Video-only senior-safety monitoring platform** — starting on the official Ring Partner API and architected for multi-vendor cloud cameras, local LAN cameras (RTSP/ONVIF), and future zero-touch pre-provisioned edge hardware.

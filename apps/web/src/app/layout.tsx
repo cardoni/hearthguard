@@ -3,10 +3,44 @@ import Link from "next/link";
 import type { ReactNode } from "react";
 import "./globals.css";
 
+const appUrl =
+  process.env.NEXT_PUBLIC_APP_URL ??
+  process.env.HEARTHGUARD_PUBLIC_WEB_URL ??
+  "http://localhost:3000";
+
 export const metadata: Metadata = {
+  metadataBase: new URL(appUrl),
+  applicationName: "HearthGuard",
   title: "HearthGuard — Senior Safety Monitoring",
   description: "Video-only senior fall detection and family response dashboard.",
   manifest: "/manifest.json",
+  appleWebApp: {
+    capable: true,
+    title: "HearthGuard",
+    statusBarStyle: "black-translucent",
+  },
+  openGraph: {
+    type: "website",
+    siteName: "HearthGuard",
+    title: "HearthGuard — Senior Safety Monitoring",
+    description:
+      "Video-only senior fall detection and family response dashboard. Zero audio capture, faces blurred.",
+    images: [
+      {
+        url: "/og-image.png",
+        width: 1200,
+        height: 630,
+        alt: "HearthGuard — Video-only senior safety monitoring",
+      },
+    ],
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: "HearthGuard — Senior Safety Monitoring",
+    description:
+      "Video-only senior fall detection and family response dashboard. Zero audio capture, faces blurred.",
+    images: ["/og-image.png"],
+  },
 };
 
 export const viewport: Viewport = {
@@ -26,7 +60,17 @@ export default function RootLayout({ children }: { children: ReactNode }) {
           <div className="container">
             <div className="header-inner">
               <Link href="/" className="brand" style={{ color: "inherit", textDecoration: "none" }}>
-                HearthGuard
+                <img
+                  src="/icons/icon.svg"
+                  alt=""
+                  width={30}
+                  height={30}
+                  className="brand-icon"
+                  aria-hidden="true"
+                />
+                <span>
+                  Hearth<span className="brand-guard">Guard</span>
+                </span>
               </Link>
               <span className="privacy-pill" aria-label="Video only, zero audio capture">
                 Video-Only &bull; Faces Blurred

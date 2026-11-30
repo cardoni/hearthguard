@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-label="HearthGuard logo">
+  <defs>
+    <linearGradient id="hg-bg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#C05120" />
+      <stop offset="100%" stop-color="#BA4F1D" />
+    </linearGradient>
+    <linearGradient id="hg-dome" x1="25%" y1="10%" x2="85%" y2="95%">
+      <stop offset="0%" stop-color="#FCD34D" />
+      <stop offset="55%" stop-color="#FBCB45" />
+      <stop offset="100%" stop-color="#F9A821" />
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#hg-bg)" />
+  <path
+    d="M 475.46 253.64 A 58.00 58.00 0 0 1 548.54 253.64 L 743.38 411.69 A 76.00 76.00 0 0 1 771.50 470.71 L 771.50 716.50 A 56.00 56.00 0 0 1 715.50 772.50 L 308.50 772.50 A 56.00 56.00 0 0 1 252.50 716.50 L 252.50 470.71 A 76.00 76.00 0 0 1 280.62 411.69 Z"
+    fill="none"
+    stroke="#FDF6E6"
+    stroke-width="48"
+    stroke-linejoin="round"
+    stroke-linecap="round"
+  />
+  <path
+    d="M 360 698 A 152 149 0 0 1 664 698 Z"
+    fill="url(#hg-dome)"
+  />
+</svg>
