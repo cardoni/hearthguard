@@ -79,7 +79,7 @@ def test_mp4_replay_is_strictly_video_only_and_extends_long_lie(tmp_path: Path) 
     source = ReplayFileFrameSource(
         mp4_path,
         camera_id="cam_test",
-        home_id="home_uncle",
+        home_id="home_demo",
         extend_long_lie_sec=3.0,
         reject_container_with_audio=True,
     )
@@ -101,7 +101,8 @@ def test_mp4_replay_is_strictly_video_only_and_extends_long_lie(tmp_path: Path) 
 
 def test_backend_webhook_hmac_verification_dedupe_and_telemetry_seam() -> None:
     secret = "test_super_secret_hmac_key"
-    app = create_app(webhook_hmac_secret=secret)
+    internal_key = "test_internal_worker_key"
+    app = create_app(webhook_hmac_secret=secret, internal_api_key=internal_key)
     client = TestClient(app)
 
     assert client.get("/healthz").status_code == 200
@@ -127,16 +128,23 @@ def test_backend_webhook_hmac_verification_dedupe_and_telemetry_seam() -> None:
     r3 = client.post("/webhooks/ring", content=body + b"tamper", headers={"X-Signature": sig})
     assert r3.status_code == 401
 
-    # ADR-005 TelemetryEvent intake accepted
+    # ADR-005 TelemetryEvent intake requires internal Bearer auth
     ev = TelemetryEvent(
-        home_id="home_uncle",
+        home_id="home_demo",
         camera_id="cam_living",
         room_name="living_room",
         timestamp_ms=1_000_000,
         event_type=TelemetryEventType.HEARTBEAT,
         camera_state=CameraState.IDLE,
     )
-    rt = client.post("/v1/telemetry", json=ev.model_dump(mode="json"))
+    rt_unauth = client.post("/v1/telemetry", json=ev.model_dump(mode="json"))
+    assert rt_unauth.status_code == 401
+
+    rt = client.post(
+        "/v1/telemetry",
+        json=ev.model_dump(mode="json"),
+        headers={"Authorization": f"Bearer {internal_key}"},
+    )
     assert rt.status_code == 202
     assert len(app.state.received_telemetry) == 1
 

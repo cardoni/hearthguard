@@ -166,13 +166,13 @@ def _default_living_room_home(camera_id: str = "cam_living") -> HomeConfig:
     )
     cam = CameraConfig(
         camera_id=camera_id,
-        home_id="home_uncle",
+        home_id="home_demo",
         room_name="living_room",
         provider=CameraProvider.REPLAY_FILE,
         power_source=PowerSource.WIRED,
         zones=[couch, entry],
     )
-    return HomeConfig(home_id="home_uncle", display_name="Uncle Apartment", cameras=[cam])
+    return HomeConfig(home_id="home_demo", display_name="Demo Apartment", cameras=[cam])
 
 
 def _default_bedroom_home(camera_id: str = "cam_bedroom") -> HomeConfig:
@@ -189,13 +189,13 @@ def _default_bedroom_home(camera_id: str = "cam_bedroom") -> HomeConfig:
     )
     cam = CameraConfig(
         camera_id=camera_id,
-        home_id="home_uncle",
+        home_id="home_demo",
         room_name="bedroom",
         provider=CameraProvider.REPLAY_FILE,
         power_source=PowerSource.WIRED,
         zones=[bed],
     )
-    return HomeConfig(home_id="home_uncle", display_name="Uncle Apartment", cameras=[cam])
+    return HomeConfig(home_id="home_demo", display_name="Demo Apartment", cameras=[cam])
 
 
 def build_standard_scenarios() -> list[SyntheticScenario]:
@@ -561,7 +561,7 @@ def build_standard_scenarios() -> list[SyntheticScenario]:
 
     # 12. Caregiver visit: 2 people, caregiver bends over for 10s then stands up
     def s12_caregiver_visit(t: float) -> FrameInferenceResult:
-        # Uncle sitting safely on couch
+        # Resident sitting safely on couch
         u_box, u_pose = _make_pose(cx=0.20, foot_y=0.62, height=0.30, torso_angle_deg=8.0)
         # Caregiver stands, bends for 10s (t=10..20), stands back up
         if 10.0 <= t < 20.0:

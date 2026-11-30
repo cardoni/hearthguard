@@ -53,7 +53,7 @@ class FakeRingPartnerServer:
         self.clock: Clock = clock or SystemClock()
         self.access_ttl_sec = access_ttl_sec
         self.accounts: dict[str, _AccountAuthState] = {}
-        self.valid_auth_codes: dict[str, str] = {"staging_code_ok": "ring_acct_uncle_01"}
+        self.valid_auth_codes: dict[str, str] = {"staging_code_ok": "ring_acct_demo_01"}
         self.reuse_violations: int = 0
         self.refresh_calls: int = 0
         self.inject_429_remaining: int = 0

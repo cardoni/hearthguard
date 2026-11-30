@@ -35,6 +35,13 @@ class ProcessedJobSummary:
     final_camera_state: str
 
 
+def _parse_bool_env(name: str, *, default: bool = False) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
+
+
 class VisionQueueWorker:
     """Claims durable `vision_jobs`, runs `VisionPipeline`, posts ADR-005 telemetry & debug overlays."""
 
@@ -45,6 +52,8 @@ class VisionQueueWorker:
         pipeline: VisionPipeline,
         frame_provider: FrameBatchProvider,
         backend_base_url: str | None = None,
+        internal_api_key: str | None = None,
+        enable_debug_overlay: bool | None = None,
         http_client: httpx.AsyncClient | None = None,
         clock: Clock | None = None,
         worker_id: str | None = None,
@@ -54,9 +63,24 @@ class VisionQueueWorker:
         self._pipeline = pipeline
         self._frame_provider = frame_provider
         self._backend_url = backend_base_url.rstrip("/") if backend_base_url else None
+        self._internal_api_key = (
+            internal_api_key
+            if internal_api_key is not None
+            else os.environ.get("HEARTHGUARD_INTERNAL_API_KEY", "")
+        ).strip()
+        self._enable_debug_overlay = (
+            enable_debug_overlay
+            if enable_debug_overlay is not None
+            else _parse_bool_env("HEARTHGUARD_ENABLE_DEBUG_UI", default=False)
+        )
         self._http = http_client
         self._clock: Clock = clock or SystemClock()
         self._worker_id = worker_id or f"vision-{socket.gethostname()}-{os.getpid()}"
+
+    def _auth_headers(self) -> dict[str, str]:
+        if not self._internal_api_key:
+            return {}
+        return {"Authorization": f"Bearer {self._internal_api_key}"}
 
     async def process_one_job(self) -> ProcessedJobSummary | None:
         """Claim and execute one PENDING vision job atomically; returns None if queue is empty."""
@@ -105,35 +129,45 @@ class VisionQueueWorker:
             emitted.extend(res.events)
             last_person_count = len(res.tracks)
             last_infer_ms = res.inference.inference_ms
-            overlay_bgr = render_pose_overlay_bgr(
-                vf.image_bgr,
-                res,
-                camera_state=runtime.state_machine.state,
-                zones=runtime.config.zones,
-                blur_faces=self._pipeline.home_config.blur_faces_default,
-            )
-            last_overlay_jpeg = encode_overlay_jpeg(overlay_bgr)
+            if self._enable_debug_overlay:
+                overlay_bgr = render_pose_overlay_bgr(
+                    vf.image_bgr,
+                    res,
+                    camera_state=runtime.state_machine.state,
+                    zones=runtime.config.zones,
+                    blur_faces=self._pipeline.home_config.blur_faces_default,
+                )
+                last_overlay_jpeg = encode_overlay_jpeg(overlay_bgr)
 
         if self._backend_url and self._http is not None:
+            auth_headers = self._auth_headers()
             for ev in emitted:
                 resp = await self._http.post(
                     f"{self._backend_url}/v1/telemetry",
                     json=ev.model_dump(mode="json"),
+                    headers=auth_headers,
                 )
                 resp.raise_for_status()
 
-            if last_overlay_jpeg is not None:
+            if self._enable_debug_overlay and last_overlay_jpeg is not None:
                 resp = await self._http.post(
                     f"{self._backend_url}/debug/frame/{job.camera_id}",
                     content=last_overlay_jpeg,
                     headers={
+                        **auth_headers,
                         "Content-Type": "image/jpeg",
                         "X-Camera-State": runtime.state_machine.state.value,
                         "X-Person-Count": str(last_person_count),
                         "X-Inference-Ms": f"{last_infer_ms:.2f}",
                     },
                 )
-                resp.raise_for_status()
+                if resp.status_code == 404:
+                    logger.info(
+                        "debug_overlay_disabled_on_backend",
+                        camera_id=job.camera_id,
+                    )
+                else:
+                    resp.raise_for_status()
 
         return ProcessedJobSummary(
             job_id=job.job_id,

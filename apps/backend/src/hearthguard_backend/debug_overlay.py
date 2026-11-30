@@ -69,24 +69,65 @@ DEBUG_LIVE_HTML = """<!doctype html>
     <div id="grid" class="grid" aria-live="polite">Loading cameras...</div>
   </main>
   <script>
+    const ALLOWED_STATES = new Set(['IDLE', 'ACTIVE', 'WATCH', 'DOWN_SUSPECTED', 'INCIDENT', 'COOLDOWN']);
+
+    function renderEmpty(grid, message) {
+      const card = document.createElement('div');
+      card.className = 'card';
+      card.textContent = message;
+      grid.replaceChildren(card);
+    }
+
+    function buildCameraCard(c) {
+      const cameraId = String(c.camera_id ?? '');
+      const cameraState = String(c.camera_state ?? 'UNKNOWN');
+      const personCount = Number(c.person_count ?? 0);
+      const inferenceMs = Number(c.inference_ms ?? 0);
+
+      const article = document.createElement('article');
+      article.className = 'card';
+
+      const img = document.createElement('img');
+      img.alt = 'Live pose overlay for ' + cameraId;
+      img.src = '/debug/snapshot/' + encodeURIComponent(cameraId) + '?t=' + Date.now();
+      article.appendChild(img);
+
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+
+      const title = document.createElement('strong');
+      title.textContent = cameraId;
+      meta.appendChild(title);
+
+      const badge = document.createElement('span');
+      badge.className = 'badge';
+      if (ALLOWED_STATES.has(cameraState)) {
+        badge.classList.add(cameraState);
+      }
+      badge.textContent = cameraState;
+      meta.appendChild(badge);
+
+      const stats = document.createElement('span');
+      stats.textContent = 'Persons: ' + personCount + ' | ' + inferenceMs + ' ms';
+      meta.appendChild(stats);
+
+      article.appendChild(meta);
+      return article;
+    }
+
     async function refresh() {
-      const res = await fetch('/debug/cameras');
-      const data = await res.json();
       const grid = document.getElementById('grid');
-      if (!data.cameras.length) {
-        grid.innerHTML = '<div class="card">No active pose overlay frames received yet. Trigger motion or run replay worker.</div>';
+      const res = await fetch('/debug/cameras', { credentials: 'same-origin' });
+      if (!res.ok) {
+        renderEmpty(grid, 'Failed to load debug cameras (HTTP ' + res.status + ').');
         return;
       }
-      grid.innerHTML = data.cameras.map(c => `
-        <article class="card">
-          <img alt="Live pose overlay for ${c.camera_id}" src="/debug/snapshot/${encodeURIComponent(c.camera_id)}?t=${Date.now()}" />
-          <div class="meta">
-            <strong>${c.camera_id}</strong>
-            <span class="badge ${c.camera_state}">${c.camera_state}</span>
-            <span>Persons: ${c.person_count} | ${c.inference_ms} ms</span>
-          </div>
-        </article>
-      `).join('');
+      const data = await res.json();
+      if (!Array.isArray(data.cameras) || !data.cameras.length) {
+        renderEmpty(grid, 'No active pose overlay frames received yet. Trigger motion or run replay worker.');
+        return;
+      }
+      grid.replaceChildren(...data.cameras.map(buildCameraCard));
     }
     refresh();
     setInterval(refresh, 500);

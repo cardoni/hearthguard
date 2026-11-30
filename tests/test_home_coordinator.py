@@ -15,7 +15,7 @@ from hearthguard_vision.home_coordinator import HomeOccupancyCoordinator
 
 def _zone_exit_event(camera_id: str, zone_type: ZoneType, ts_ms: int) -> TelemetryEvent:
     return TelemetryEvent(
-        home_id="home_uncle",
+        home_id="home_demo",
         camera_id=camera_id,
         room_name="hallway",
         timestamp_ms=ts_ms,
@@ -32,8 +32,8 @@ def _occ(coord: HomeOccupancyCoordinator) -> HomeOccupancyState:
 
 def test_away_transition_safety_cap_and_motion_restore() -> None:
     cfg = HomeConfig(
-        home_id="home_uncle",
-        display_name="Uncle Apt",
+        home_id="home_demo",
+        display_name="Demo Residence",
         thresholds=DetectionThresholds(away_confirm_silence_sec=180.0, away_max_inferred_hours=6.0),
     )
     coord = HomeOccupancyCoordinator(cfg)
@@ -71,8 +71,8 @@ def test_away_transition_safety_cap_and_motion_restore() -> None:
 
 def test_visit_active_logs_caregiver_visit_and_suspends_solo_bathroom_dwell() -> None:
     cfg = HomeConfig(
-        home_id="home_uncle",
-        display_name="Uncle Apt",
+        home_id="home_demo",
+        display_name="Demo Residence",
         thresholds=DetectionThresholds(bathroom_max_minutes=30.0),
     )
     coord = HomeOccupancyCoordinator(cfg)
@@ -114,8 +114,8 @@ def test_visit_active_logs_caregiver_visit_and_suspends_solo_bathroom_dwell() ->
 
 def test_solo_bathroom_dwell_fires_and_clears_on_reappearance() -> None:
     cfg = HomeConfig(
-        home_id="home_uncle",
-        display_name="Uncle Apt",
+        home_id="home_demo",
+        display_name="Demo Residence",
         thresholds=DetectionThresholds(bathroom_max_minutes=40.0),
     )
     coord = HomeOccupancyCoordinator(cfg)

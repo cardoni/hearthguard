@@ -24,4 +24,4 @@ Commercial-use compliance ledger for HearthGuard. **Zero AGPL-3.0 code or non-co
 | **UR Fall Detection (URFD)** | Local offline algorithm evaluation only | **PROHIBITED** | Verify University of Rzeszów academic license before download; never train production weights or ship clips. |
 | **Le2i / ImViA Fall Dataset** | Local offline algorithm evaluation only | **PROHIBITED** | Academic benchmarking only; short clips extended via synthetic long-lie harness. |
 | **HearthGuard Synthetic Scenarios** | CI, unit tests, `make eval` baseline | Permitted (generated in-repo) | Deterministic procedural pose & MP4 scenarios in `eval/synthetic_scenarios.py`. |
-| **Owner-Recorded Staged Clips** | Private local/encrypted evaluation only | Never committed to git | Consent-recorded clips from uncle's apartment (gitignored under `eval/datasets/private/`). |
+| **Owner-Recorded Staged Clips** | Private local/encrypted evaluation only | Never committed to git | Consent-recorded clips from a test residence (gitignored under `eval/datasets/private/`). |

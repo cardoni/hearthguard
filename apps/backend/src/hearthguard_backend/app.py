@@ -12,6 +12,8 @@ Implements Phase 1 production architecture (ADR-001, ADR-004, ADR-005):
 
 from __future__ import annotations
 
+import base64
+import hmac
 import json
 import os
 from collections.abc import AsyncIterator
@@ -53,6 +55,42 @@ class _PendingOAuthState:
     created_at_ms: int
 
 
+def _parse_bool_env(name: str, *, default: bool = False) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _verify_bearer_token(authorization: str | None, expected_key: str) -> bool:
+    """Verify `Authorization: Bearer <token>` in constant time."""
+    if not authorization or not expected_key:
+        return False
+    parts = authorization.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return False
+    return hmac.compare_digest(parts[1].strip().encode("utf-8"), expected_key.encode("utf-8"))
+
+
+def _verify_admin_authorization(authorization: str | None, expected_key: str) -> bool:
+    """Verify Bearer token OR HTTP Basic password matching `expected_key` in constant time."""
+    if not authorization or not expected_key:
+        return False
+    if _verify_bearer_token(authorization, expected_key):
+        return True
+    parts = authorization.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "basic":
+        return False
+    try:
+        decoded = base64.b64decode(parts[1].strip().encode("ascii"), validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return False
+    _user, sep, password = decoded.partition(":")
+    if not sep:
+        return False
+    return hmac.compare_digest(password.encode("utf-8"), expected_key.encode("utf-8"))
+
+
 def _default_cipher() -> TokenCipher:
     if os.environ.get("HEARTHGUARD_TOKEN_ENCRYPTION_KEYS", "").strip():
         return TokenCipher.from_env()
@@ -68,7 +106,7 @@ def _default_auth_config() -> RingAuthConfig:
         client_id=os.environ.get("RING_CLIENT_ID", "unconfigured_client_id"),
         client_secret=os.environ.get("RING_CLIENT_SECRET", "unconfigured_client_secret"),
         redirect_uri=os.environ.get(
-            "RING_REDIRECT_URI", "https://hearthguard-backend.fly.dev/auth/ring/callback"
+            "RING_REDIRECT_URI", "http://localhost:8080/auth/ring/callback"
         ),
         scopes=[s for s in scopes_raw.split() if s],
     )
@@ -77,6 +115,10 @@ def _default_auth_config() -> RingAuthConfig:
 def create_app(
     *,
     webhook_hmac_secret: str | None = None,
+    internal_api_key: str | None = None,
+    admin_api_key: str | None = None,
+    enable_debug_ui: bool | None = None,
+    oauth_state_ttl_sec: float = 600.0,
     db: DatabaseManager | None = None,
     cipher: TokenCipher | None = None,
     ring_client: RingPartnerClient | None = None,
@@ -91,6 +133,22 @@ def create_app(
         if webhook_hmac_secret is not None
         else os.environ.get("RING_WEBHOOK_HMAC_SECRET", "")
     )
+    active_internal_key = (
+        internal_api_key
+        if internal_api_key is not None
+        else os.environ.get("HEARTHGUARD_INTERNAL_API_KEY", "")
+    ).strip()
+    active_admin_key = (
+        admin_api_key
+        if admin_api_key is not None
+        else os.environ.get("HEARTHGUARD_ADMIN_API_KEY", "")
+    ).strip()
+    active_debug_ui_enabled = (
+        enable_debug_ui
+        if enable_debug_ui is not None
+        else _parse_bool_env("HEARTHGUARD_ENABLE_DEBUG_UI", default=False)
+    )
+    oauth_state_ttl_ms = max(1, round(oauth_state_ttl_sec * 1000))
     database_url = os.environ.get("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
     owns_db = db is None
     active_db = db or DatabaseManager(database_url, pool_size=3, max_overflow=2, pool_timeout=1.5)
@@ -111,6 +169,51 @@ def create_app(
     pending_oauth: dict[str, _PendingOAuthState] = {}
     received_telemetry: list[TelemetryEvent] = []
     schema_ready = False
+
+    def _require_internal_auth(authorization: str | None) -> None:
+        if not active_internal_key:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Internal API authentication not configured",
+            )
+        if not _verify_bearer_token(authorization, active_internal_key):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    def _require_admin_auth(
+        authorization: str | None, *, allow_basic_challenge: bool = False
+    ) -> None:
+        if not active_admin_key:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Admin API authentication not configured",
+            )
+        if not _verify_admin_authorization(authorization, active_admin_key):
+            challenge = 'Basic realm="HearthGuard Debug"' if allow_basic_challenge else "Bearer"
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized",
+                headers={"WWW-Authenticate": challenge},
+            )
+
+    def _require_debug_enabled() -> None:
+        if not active_debug_ui_enabled:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Not found",
+            )
+
+    def _prune_expired_oauth_states(now_ms: int) -> None:
+        expired = [
+            key
+            for key, entry in pending_oauth.items()
+            if (now_ms - entry.created_at_ms) > oauth_state_ttl_ms
+        ]
+        for key in expired:
+            pending_oauth.pop(key, None)
 
     async def _ensure_schema() -> None:
         nonlocal schema_ready
@@ -237,8 +340,12 @@ def create_app(
     async def ring_oauth_start(
         home_id: str = Query(..., min_length=1),
         org_id: str = Query(default="family_default"),
+        authorization: str | None = Header(default=None, alias="Authorization"),
     ) -> dict[str, str]:
         """Start Partner-initiated Ring OAuth 2.0 PKCE S256 linking flow (ADR-004)."""
+        _require_admin_auth(authorization)
+        now_ms = active_clock.now_ms()
+        _prune_expired_oauth_states(now_ms)
         pkce = generate_pkce_pair()
         strategy = PartnerInitiatedPkceStrategy()
         authorize_url = strategy.build_authorize_url(active_auth_config, pkce)
@@ -246,7 +353,7 @@ def create_app(
             home_id=home_id,
             org_id=org_id,
             pkce=pkce,
-            created_at_ms=active_clock.now_ms(),
+            created_at_ms=now_ms,
         )
         return {
             "mode": strategy.mode_name,
@@ -261,8 +368,10 @@ def create_app(
     ) -> dict[str, Any]:
         """Complete PKCE S256 callback, store encrypted tokens keyed by Ring Account ID, and sync devices."""
         await _ensure_schema()
+        now_ms = active_clock.now_ms()
+        _prune_expired_oauth_states(now_ms)
         pending = pending_oauth.pop(state, None)
-        if pending is None:
+        if pending is None or (now_ms - pending.created_at_ms) > oauth_state_ttl_ms:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Unknown or expired OAuth state parameter",
@@ -363,12 +472,20 @@ def create_app(
         return results
 
     @app.post("/v1/ring/accounts/{ring_account_id}/sync-devices")
-    async def sync_ring_devices(ring_account_id: str) -> dict[str, Any]:
+    async def sync_ring_devices(
+        ring_account_id: str,
+        authorization: str | None = Header(default=None, alias="Authorization"),
+    ) -> dict[str, Any]:
+        _require_admin_auth(authorization)
         cameras = await _sync_account_devices(ring_account_id)
         return {"ring_account_id": ring_account_id, "cameras": cameras}
 
     @app.get("/v1/homes/{home_id}/cameras")
-    async def list_home_cameras(home_id: str) -> dict[str, Any]:
+    async def list_home_cameras(
+        home_id: str,
+        authorization: str | None = Header(default=None, alias="Authorization"),
+    ) -> dict[str, Any]:
+        _require_admin_auth(authorization)
         await _ensure_schema()
         async with active_db.session() as session:
             rows = (
@@ -395,8 +512,12 @@ def create_app(
         }
 
     @app.post("/v1/telemetry", status_code=status.HTTP_202_ACCEPTED)
-    async def ingest_telemetry(event: TelemetryEvent) -> dict[str, str]:
+    async def ingest_telemetry(
+        event: TelemetryEvent,
+        authorization: str | None = Header(default=None, alias="Authorization"),
+    ) -> dict[str, str]:
         """Receive and persist typed ADR-005 TelemetryEvents from cloud or edge VisionPipelines."""
+        _require_internal_auth(authorization)
         await _ensure_schema()
         received_telemetry.append(event)
         now_ms = active_clock.now_ms()
@@ -425,18 +546,33 @@ def create_app(
         )
         return {"status": "accepted", "event_id": event.event_id}
 
-    # --- Live Staging Debug Pose Overlay UI ---
+    # --- Live Staging Debug Pose Overlay UI (explicit opt-in via HEARTHGUARD_ENABLE_DEBUG_UI) ---
 
     @app.get("/debug/live", response_class=HTMLResponse)
-    async def debug_live_page() -> HTMLResponse:
-        return HTMLResponse(content=DEBUG_LIVE_HTML)
+    async def debug_live_page(
+        authorization: str | None = Header(default=None, alias="Authorization"),
+    ) -> HTMLResponse:
+        _require_debug_enabled()
+        _require_admin_auth(authorization, allow_basic_challenge=True)
+        return HTMLResponse(content=DEBUG_LIVE_HTML, headers={"Cache-Control": "no-store"})
 
     @app.get("/debug/cameras")
-    async def debug_cameras() -> dict[str, Any]:
+    async def debug_cameras(
+        response: Response,
+        authorization: str | None = Header(default=None, alias="Authorization"),
+    ) -> dict[str, Any]:
+        _require_debug_enabled()
+        _require_admin_auth(authorization, allow_basic_challenge=True)
+        response.headers["Cache-Control"] = "no-store"
         return {"cameras": debug_hub.list_cameras()}
 
     @app.get("/debug/snapshot/{camera_id}")
-    async def debug_snapshot(camera_id: str) -> Response:
+    async def debug_snapshot(
+        camera_id: str,
+        authorization: str | None = Header(default=None, alias="Authorization"),
+    ) -> Response:
+        _require_debug_enabled()
+        _require_admin_auth(authorization, allow_basic_challenge=True)
         frame = debug_hub.get(camera_id)
         if frame is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No frame available")
@@ -450,10 +586,13 @@ def create_app(
     async def debug_publish_frame(
         camera_id: str,
         request: Request,
+        authorization: str | None = Header(default=None, alias="Authorization"),
         x_camera_state: str = Header(default="ACTIVE", alias="X-Camera-State"),
         x_person_count: int = Header(default=0, alias="X-Person-Count"),
         x_inference_ms: float = Header(default=0.0, alias="X-Inference-Ms"),
     ) -> Response:
+        _require_debug_enabled()
+        _require_internal_auth(authorization)
         jpeg_bytes = await request.body()
         if not jpeg_bytes:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Empty frame")

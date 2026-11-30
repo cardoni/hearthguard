@@ -25,7 +25,7 @@ def _cam_cfg(**thresh_overrides: float | bool | int) -> CameraConfig:
     thresholds = DetectionThresholds.model_validate(thresh_overrides)
     return CameraConfig(
         camera_id="cam_living",
-        home_id="home_uncle",
+        home_id="home_demo",
         room_name="living_room",
         power_source=PowerSource.WIRED,
         thresholds=thresholds,
@@ -265,7 +265,7 @@ def test_vlm_budget_kill_switch_and_false_alarm_rejection() -> None:
     # Second call blocked by monthly_cap_per_home=1
     assert (
         budget_on.verify(
-            home_id="home_uncle", blurred_jpeg_b64_frames=["abc"], room_name="r", down_tier="T1"
+            home_id="home_demo", blurred_jpeg_b64_frames=["abc"], room_name="r", down_tier="T1"
         )
         is None
     )

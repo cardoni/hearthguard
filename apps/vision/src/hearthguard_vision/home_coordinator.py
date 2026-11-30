@@ -63,7 +63,7 @@ class HomeOccupancyCoordinator:
         self.completed_visits: list[CaregiverVisitRecord] = []
 
     def set_manual_away(self, *, until_ms: int | None, now_ms: int) -> list[TelemetryEvent]:
-        """Family one-tap PWA override ('Uncle is with me until ...')."""
+        """Family one-tap PWA override ('Resident is with me until ...')."""
         self._manual_away_until_ms = until_ms
         if until_ms is not None and until_ms > now_ms:
             return self._transition(HomeOccupancyState.AWAY, now_ms, "manual_family_override")

@@ -26,7 +26,7 @@ from hearthguard_ring_client.ring_partner import RingPartnerClient
 async def test_48h_token_rotation_soak_zero_reuse_lockouts() -> None:
     clock = SimulatedClock(start_ms=1_764_460_800_000)
     fake_ring = FakeRingPartnerServer(clock=clock, access_ttl_sec=14400)  # 4h access TTL
-    access0, refresh0 = fake_ring.seed_account("ring_acct_uncle_01")
+    access0, refresh0 = fake_ring.seed_account("ring_acct_demo_01")
 
     db = DatabaseManager("sqlite+aiosqlite:///:memory:")
     await db.create_schema()
@@ -34,7 +34,7 @@ async def test_48h_token_rotation_soak_zero_reuse_lockouts() -> None:
     auth_cfg = RingAuthConfig(
         client_id="cid",
         client_secret="csec",
-        redirect_uri="https://hearthguard-backend.fly.dev/auth/ring/callback",
+        redirect_uri="https://example.com/auth/ring/callback",
         token_url="https://oauth.ring.com/oauth/token",
     )
     ring_client = RingPartnerClient(
@@ -54,27 +54,27 @@ async def test_48h_token_rotation_soak_zero_reuse_lockouts() -> None:
         async with db.session() as session, session.begin():
             session.add(
                 HomeRow(
-                    home_id="home_uncle",
-                    display_name="Uncle Apartment",
+                    home_id="home_demo",
+                    display_name="Demo Apartment",
                     created_at_ms=clock.now_ms(),
                     updated_at_ms=clock.now_ms(),
                 )
             )
         await refresher.store_linked_account(
-            ring_account_id="ring_acct_uncle_01",
-            home_id="home_uncle",
+            ring_account_id="ring_acct_demo_01",
+            home_id="home_demo",
             token_response=OAuthTokenResponse(
                 access_token=access0,
                 refresh_token=refresh0,
                 expires_in=14400,
-                ring_account_id="ring_acct_uncle_01",
+                ring_account_id="ring_acct_demo_01",
             ),
         )
 
         # Simulate 48 hours in 30-minute increments (96 ticks -> ~13 proactive rotations)
         for tick_idx in range(96):
             clock.advance(1800.0)
-            current = await refresher.read_access_token("ring_acct_uncle_01")
+            current = await refresher.read_access_token("ring_acct_demo_01")
 
             # Launch concurrent scheduler refreshes + burst of worker 401 recovery requests
             tasks = [
@@ -85,13 +85,13 @@ async def test_48h_token_rotation_soak_zero_reuse_lockouts() -> None:
                 # Simulate 3 workers hitting 401 concurrently on the same stale token version
                 outcomes_401 = await asyncio.gather(
                     refresher.recover_after_401(
-                        "ring_acct_uncle_01", failed_token_version=current.token_version
+                        "ring_acct_demo_01", failed_token_version=current.token_version
                     ),
                     refresher.recover_after_401(
-                        "ring_acct_uncle_01", failed_token_version=current.token_version
+                        "ring_acct_demo_01", failed_token_version=current.token_version
                     ),
                     refresher.recover_after_401(
-                        "ring_acct_uncle_01", failed_token_version=current.token_version
+                        "ring_acct_demo_01", failed_token_version=current.token_version
                     ),
                 )
                 assert all(
@@ -101,11 +101,11 @@ async def test_48h_token_rotation_soak_zero_reuse_lockouts() -> None:
             await asyncio.gather(*tasks)
 
             # Verify stored access token is valid on Fake Ring API at every single 30m tick
-            live_tok = await refresher.read_access_token("ring_acct_uncle_01")
+            live_tok = await refresher.read_access_token("ring_acct_demo_01")
             devices = await ring_client.list_devices(live_tok.access_token)
             assert len(devices) == 2
 
-        final_tok = await refresher.read_access_token("ring_acct_uncle_01")
+        final_tok = await refresher.read_access_token("ring_acct_demo_01")
         assert fake_ring.reuse_violations == 0
         assert final_tok.auth_status == "ACTIVE"
         assert final_tok.token_version >= 13

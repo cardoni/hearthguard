@@ -1,4 +1,4 @@
-"""Ring Partner API Staging Probe CLI — empirically resolves §3 unknowns on your uncle's staging account.
+"""Ring Partner API Staging Probe CLI — empirically resolves §3 unknowns on a staging Ring account.
 
 Tests:
 1. Device discovery (`GET /v1/devices?include=status,capabilities,location,configurations`) -> wired vs battery & permissions.
