@@ -254,6 +254,29 @@ class PowerAwareSnapshotProvider:
     rtsps_probe_fn: Callable[[str, str, int], Any] | None = None
     _last_hash_by_device: dict[str, str] = field(default_factory=dict)
 
+    def _decode_jpeg_to_video_frame(
+        self, raw_img: bytes, *, device_id: str, home_id: str, timestamp_ms: int
+    ) -> VideoFrame | None:
+        arr = np.frombuffer(raw_img, dtype=np.uint8)
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if bgr is None:
+            return None
+        h, w = bgr.shape[:2]
+        return VideoFrame(
+            image_bgr=np.asarray(bgr, dtype=np.uint8),
+            metadata=FrameMetadata(
+                camera_id=device_id,
+                home_id=home_id,
+                timestamp_ms=timestamp_ms,
+                width=w,
+                height=h,
+                frame_index=0,
+                is_ir_night=detect_ir_night_mode(np.asarray(bgr, dtype=np.uint8)),
+                provider=CameraProvider.RING_PARTNER,
+                has_audio=False,
+            ),
+        )
+
     async def fetch_watch_snapshot(
         self,
         *,
@@ -263,7 +286,10 @@ class PowerAwareSnapshotProvider:
         power_source: PowerSource,
         timestamp_ms: int,
         component_id: str | None = None,
+        allow_history_fallback: bool = True,
+        force_live_probe: bool = False,
     ) -> SnapshotResult:
+        stale_frame: VideoFrame | None = None
         raw_img = await self.ring_client.download_snapshot(
             access_token,
             device_id,
@@ -273,32 +299,66 @@ class PowerAwareSnapshotProvider:
         if raw_img:
             digest = hashlib.sha256(raw_img).hexdigest()
             prev_digest = self._last_hash_by_device.get(device_id)
-            if digest != prev_digest:
-                arr = np.frombuffer(raw_img, dtype=np.uint8)
-                bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-                if bgr is not None:
+            decoded = self._decode_jpeg_to_video_frame(
+                raw_img, device_id=device_id, home_id=home_id, timestamp_ms=timestamp_ms
+            )
+            if decoded is not None:
+                if digest != prev_digest:
                     self._last_hash_by_device[device_id] = digest
-                    h, w = bgr.shape[:2]
-                    vf = VideoFrame(
-                        image_bgr=np.asarray(bgr, dtype=np.uint8),
-                        metadata=FrameMetadata(
-                            camera_id=device_id,
-                            home_id=home_id,
-                            timestamp_ms=timestamp_ms,
-                            width=w,
-                            height=h,
-                            frame_index=0,
-                            is_ir_night=detect_ir_night_mode(np.asarray(bgr, dtype=np.uint8)),
-                            provider=CameraProvider.RING_PARTNER,
-                            has_audio=False,
-                        ),
+                    return SnapshotResult(
+                        frame=decoded, is_fresh=True, source_kind="image_download"
                     )
-                    return SnapshotResult(frame=vf, is_fresh=True, source_kind="image_download")
-
+                stale_frame = decoded
             logger.info("ring_snapshot_stale_detected", device_id=device_id)
 
-        # Fallback path: 1-keyframe RTSPS micro-probe ONLY for wired cameras
-        if power_source == PowerSource.BATTERY:
+        # Idle camera fallback (safe for BOTH wired and battery): pull snapshot from latest recorded event
+        if raw_img is None and allow_history_fallback:
+            try:
+                events = await self.ring_client.get_history_events(access_token, device_id)
+            except Exception as hist_exc:
+                logger.info(
+                    "ring_history_snapshot_lookup_failed",
+                    device_id=device_id,
+                    error=str(hist_exc),
+                )
+                events = []
+            if events:
+                latest = events[-1]
+                cand_ts = (
+                    min(latest.end_timestamp_ms, latest.timestamp_ms + 2_000)
+                    if latest.end_timestamp_ms is not None
+                    and latest.end_timestamp_ms > latest.timestamp_ms
+                    else latest.timestamp_ms + 1_000
+                )
+                for ts_try in (cand_ts, latest.timestamp_ms):
+                    try:
+                        hist_img = await self.ring_client.download_snapshot(
+                            access_token,
+                            device_id,
+                            timestamp_ms=ts_try,
+                            component_id=component_id,
+                        )
+                    except Exception:
+                        hist_img = None
+                    if hist_img:
+                        decoded_hist = self._decode_jpeg_to_video_frame(
+                            hist_img,
+                            device_id=device_id,
+                            home_id=home_id,
+                            timestamp_ms=ts_try,
+                        )
+                        if decoded_hist is not None:
+                            self._last_hash_by_device[device_id] = hashlib.sha256(
+                                hist_img
+                            ).hexdigest()
+                            return SnapshotResult(
+                                frame=decoded_hist,
+                                is_fresh=True,
+                                source_kind="history_snapshot",
+                            )
+
+        # Fallback path: 1-keyframe RTSPS micro-probe ONLY for wired cameras (or manual dashboard probe)
+        if power_source == PowerSource.BATTERY and not force_live_probe:
             logger.warning(
                 "battery_camera_watch_micro_probe_skipped",
                 device_id=device_id,
@@ -308,13 +368,24 @@ class PowerAwareSnapshotProvider:
 
         if self.rtsps_probe_fn is not None:
             rtsps_url = self.ring_client.build_rtsps_url(device_id, component_id=component_id)
-            probed_frame = await self.rtsps_probe_fn(rtsps_url, access_token, timestamp_ms)
+            try:
+                probed_frame = await self.rtsps_probe_fn(rtsps_url, access_token, timestamp_ms)
+            except Exception as probe_exc:
+                logger.info(
+                    "ring_rtsps_micro_probe_failed",
+                    device_id=device_id,
+                    error=str(probe_exc),
+                )
+                probed_frame = None
             if probed_frame is not None:
                 return SnapshotResult(
                     frame=probed_frame,
                     is_fresh=True,
                     source_kind="rtsps_micro_probe",
                 )
+
+        if force_live_probe and stale_frame is not None:
+            return SnapshotResult(frame=stale_frame, is_fresh=False, source_kind="cached_snapshot")
 
         return SnapshotResult(frame=None, is_fresh=False, source_kind="unavailable")
 
@@ -340,7 +411,9 @@ class HistoryEventPoller:
         max_ts = since_ms or 0
         for ev in events:
             max_ts = max(max_ts, ev.timestamp_ms)
-            if ev.event_type == "motion_detected" and ev.sub_type == "human":
+            is_human_tagged = ev.event_type == "motion_detected" and ev.sub_type == "human"
+            is_raw_history_motion = ev.event_type == "motion" and ev.sub_type in ("human", "motion")
+            if is_human_tagged or is_raw_history_motion:
                 triggers.append(
                     MotionTriggerEvent(
                         request_id=f"history:{ev.event_id}",

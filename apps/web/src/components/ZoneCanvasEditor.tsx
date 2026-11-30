@@ -2,6 +2,7 @@
 
 import { type MouseEvent, useCallback, useEffect, useRef, useState } from "react";
 import { AuthenticatedPageGate } from "@/components/AuthGateCard";
+import { WhepLiveStreamPanel } from "@/components/WhepLiveStreamPanel";
 import { useAuth } from "@/context/AuthContext";
 import {
   type CameraSummary,
@@ -62,9 +63,11 @@ export function ZoneCanvasEditor() {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [probing, setProbing] = useState(false);
+  const [showLiveStream, setShowLiveStream] = useState(false);
 
   const canWrite = Boolean(principal?.can_write);
   const effectiveCameraId = cameraId === "__custom__" ? customCamId.trim() : cameraId;
+  const selectedCamObj = cameras.find((c) => c.camera_id === cameraId);
 
   const loadCamerasAndFrames = useCallback(async () => {
     if (!activeHomeId || !accessToken) return;
@@ -269,20 +272,23 @@ export function ZoneCanvasEditor() {
     if (!activeHomeId || !accessToken || !effectiveCameraId) return;
     setProbing(true);
     setStatusMsg(null);
-    try {
-      const res = await probeHomeCameraNow(activeHomeId, effectiveCameraId, accessToken);
-      if (res.live_frame) {
-        setBgFrameB64(res.live_frame.overlay_jpeg_b64);
-        setStatusMsg("Loaded fresh face-blurred camera view onto canvas.");
-      } else {
-        setStatusMsg(`Snapshot probe finished (${res.status}), no fresh image returned by camera.`);
+      try {
+        const res = await probeHomeCameraNow(activeHomeId, effectiveCameraId, accessToken);
+        if (res.live_frame) {
+          setBgFrameB64(res.live_frame.overlay_jpeg_b64);
+          setStatusMsg("Loaded fresh face-blurred camera view onto canvas.");
+        } else {
+          setStatusMsg(
+            res.last_error ||
+              "No cloud snapshot available right now — click 'Live Stream (WebRTC)' above to wake the camera and capture a live room frame."
+          );
+        }
+      } catch (err: unknown) {
+        setStatusMsg(err instanceof Error ? err.message : "Failed to fetch camera snapshot.");
+      } finally {
+        setProbing(false);
       }
-    } catch (err: unknown) {
-      setStatusMsg(err instanceof Error ? err.message : "Failed to fetch camera snapshot.");
-    } finally {
-      setProbing(false);
     }
-  }
 
   async function handleSaveAll() {
     if (!activeHomeId || !accessToken || !effectiveCameraId) {
@@ -317,17 +323,49 @@ export function ZoneCanvasEditor() {
             </p>
           </div>
           {canWrite && cameraId !== "__custom__" && effectiveCameraId && (
-            <button
-              type="button"
-              id="zones-probe-snapshot-btn"
-              className="btn btn-secondary btn-sm"
-              onClick={handleProbeSnapshot}
-              disabled={probing}
-            >
-              {probing ? "Capturing..." : "Capture Fresh Camera Snapshot"}
-            </button>
+            <div className="inline-actions">
+              {selectedCamObj?.provider === "ring_partner" && (
+                <button
+                  type="button"
+                  id="zones-live-whep-btn"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => setShowLiveStream((v) => !v)}
+                >
+                  {showLiveStream ? "Close Live Stream" : "Live Stream (WebRTC)"}
+                </button>
+              )}
+              <button
+                type="button"
+                id="zones-probe-snapshot-btn"
+                className="btn btn-secondary btn-sm"
+                onClick={handleProbeSnapshot}
+                disabled={probing}
+              >
+                {probing ? "Capturing..." : "Capture Cloud Snapshot"}
+              </button>
+            </div>
           )}
         </div>
+
+        {showLiveStream &&
+          activeHomeId &&
+          accessToken &&
+          selectedCamObj &&
+          selectedCamObj.provider === "ring_partner" && (
+            <WhepLiveStreamPanel
+              homeId={activeHomeId}
+              cameraId={selectedCamObj.camera_id}
+              cameraName={selectedCamObj.room_name}
+              accessToken={accessToken}
+              onFrameIngested={(lf) => {
+                setBgFrameB64(lf.overlay_jpeg_b64);
+                setStatusMsg(
+                  "Captured live camera frame onto canvas! You can close the live stream and draw your zones below."
+                );
+              }}
+              onClose={() => setShowLiveStream(false)}
+            />
+          )}
 
         <div className="card">
           <div className="actions-grid two-col" style={{ marginTop: 0 }}>

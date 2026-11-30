@@ -541,7 +541,10 @@ class MultiHomeVisionRuntime:
         ring_account_id = cam_row.ring_account_id
         power_source = _parse_power_source(cam_row.power_source)
         comp_ids = json.loads(cam_row.component_ids_json) if cam_row.component_ids_json else []
-        comp_id = str(comp_ids[0]) if comp_ids else None
+        # Official Ring Partner API: `components` / `component_id` is only needed on multi-lens devices
+        comp_id = str(comp_ids[0]) if len(comp_ids) > 1 else None
+        payload: dict[str, Any] = json.loads(job.payload_json) if job.payload_json else {}
+        is_manual_probe = str(payload.get("requested_by") or "") == "dashboard_probe"
 
         try:
             access_token, token_ver = await self._read_ring_access_token(ring_account_id)
@@ -581,7 +584,6 @@ class MultiHomeVisionRuntime:
                             clock_ms_fn=self._clock.now_ms,
                         )
                         if frames:
-                            # Approximate compressed H.264 egress (~0.18 MB / sec)
                             egress_mb = round(len(frames) * 0.036, 3)
                             return frames, "rtsps_live", egress_mb
                     except Exception as rtsps_exc:
@@ -595,20 +597,43 @@ class MultiHomeVisionRuntime:
                 self._budget.release_stream(job.home_id)
 
         # 2. Power-aware snapshot path (primary for snapshot_watch; automatic fallback for motion_human)
-        probe_transport = PyAvRtspsTransport(
-            camera_id=job.camera_id,
-            home_id=job.home_id,
-            org_id=cam_row.org_id,
-            auth_strategy=self._ring_client.rtsps_auth_strategy,
-            socket_timeout_sec=5.0,
-        )
+        async def _multi_strategy_keyframe_probe(
+            rtsps_url: str, tok: str, ts_ms: int
+        ) -> VideoFrame | None:
+            seen: set[RtspsAuthStrategy] = set()
+            for strat in (self._ring_client.rtsps_auth_strategy, RtspsAuthStrategy.QUERY_TOKEN):
+                if strat in seen:
+                    continue
+                seen.add(strat)
+                probe_tx = PyAvRtspsTransport(
+                    camera_id=job.camera_id,
+                    home_id=job.home_id,
+                    org_id=cam_row.org_id,
+                    auth_strategy=strat,
+                    socket_timeout_sec=5.0,
+                )
+                try:
+                    vf = await probe_tx.grab_single_keyframe(rtsps_url, tok, ts_ms)
+                    if vf is not None:
+                        return vf
+                except Exception as tx_exc:
+                    logger.info(
+                        "vision_rtsps_micro_probe_strategy_failed",
+                        camera_id=job.camera_id,
+                        strategy=strat.value,
+                        error=str(tx_exc),
+                    )
+            return None
+
         provider = self._snapshot_providers.get(job.camera_id)
         if provider is None:
             provider = PowerAwareSnapshotProvider(
                 ring_client=self._ring_client,
-                rtsps_probe_fn=probe_transport.grab_single_keyframe,
+                rtsps_probe_fn=_multi_strategy_keyframe_probe,
             )
             self._snapshot_providers[job.camera_id] = provider
+        else:
+            provider.rtsps_probe_fn = _multi_strategy_keyframe_probe
 
         try:
             snap = await provider.fetch_watch_snapshot(
@@ -618,19 +643,32 @@ class MultiHomeVisionRuntime:
                 power_source=power_source,
                 timestamp_ms=now_ms,
                 component_id=comp_id,
+                force_live_probe=is_manual_probe,
             )
         except RingUnauthorizedError:
             refreshed = await self._recover_ring_token_401(ring_account_id, token_ver)
             if not refreshed:
                 return [], "unauthorized", 0.0
-            snap = await provider.fetch_watch_snapshot(
-                access_token=refreshed,
-                device_id=job.camera_id,
-                home_id=job.home_id,
-                power_source=power_source,
-                timestamp_ms=self._clock.now_ms(),
-                component_id=comp_id,
+            try:
+                snap = await provider.fetch_watch_snapshot(
+                    access_token=refreshed,
+                    device_id=job.camera_id,
+                    home_id=job.home_id,
+                    power_source=power_source,
+                    timestamp_ms=self._clock.now_ms(),
+                    component_id=comp_id,
+                    force_live_probe=is_manual_probe,
+                )
+            except httpx.HTTPStatusError as http_exc:
+                return [], f"ring_http_{http_exc.response.status_code}", 0.0
+        except httpx.HTTPStatusError as http_exc:
+            logger.warning(
+                "vision_snapshot_http_error",
+                camera_id=job.camera_id,
+                status_code=http_exc.response.status_code,
+                body=http_exc.response.text[:200],
             )
+            return [], f"ring_http_{http_exc.response.status_code}", 0.0
 
         if snap.frame is not None:
             return [snap.frame], snap.source_kind, 0.05
@@ -670,7 +708,7 @@ class MultiHomeVisionRuntime:
                 return None
 
         try:
-            summary = await self._execute_claimed_job(job)
+            summary, diag_note = await self._execute_claimed_job(job)
         except Exception as exc:
             logger.exception(
                 "vision_runtime_job_failed", job_id=job.job_id, camera_id=job.camera_id
@@ -681,12 +719,19 @@ class MultiHomeVisionRuntime:
                 )
             raise
 
+        done_ms = self._clock.now_ms()
         async with self._db.session() as session, session.begin():
-            await self._queue.complete_job(session, job_id=job.job_id, now_ms=self._clock.now_ms())
+            await self._queue.complete_job(session, job_id=job.job_id, now_ms=done_ms)
+            if diag_note is not None:
+                row = await session.get(VisionJobRow, job.job_id)
+                if row is not None:
+                    row.last_error = diag_note
         self.jobs_processed_total += 1
         return summary
 
-    async def _execute_claimed_job(self, job: VisionJobRow) -> ProcessedJobSummary:
+    async def _execute_claimed_job(
+        self, job: VisionJobRow
+    ) -> tuple[ProcessedJobSummary, str | None]:
         pipeline = await self._sync_home_pipeline(job.home_id)
         payload: dict[str, Any] = json.loads(job.payload_json) if job.payload_json else {}
 
@@ -705,6 +750,7 @@ class MultiHomeVisionRuntime:
         emitted: list[TelemetryEvent] = []
         source_kind = job.job_type
         egress_mb = 0.0
+        diag_note: str | None = None
 
         if job.job_type == "synthetic_demo":
             scenario = str(payload.get("scenario") or "walk_through")
@@ -735,6 +781,11 @@ class MultiHomeVisionRuntime:
                 ev_ts = int(payload.get("timestamp") or self._clock.now_ms())
                 emitted.extend(runtime.state_machine.on_motion_trigger(ev_ts, "human"))
             frames, source_kind, egress_mb = await self._fetch_live_frames_for_job(job)
+            if not frames:
+                diag_note = (
+                    f"No frame available from Ring ({source_kind}). "
+                    "Use 'Live Camera Stream (WebRTC)' or trigger motion in front of the camera."
+                )
             overlay_b64, last_count, last_ms, total_ms, frame_events = await asyncio.to_thread(
                 self._run_frames_sync,
                 pipeline=pipeline,
@@ -765,7 +816,10 @@ class MultiHomeVisionRuntime:
             frames_count=len(frames),
             total_infer_ms=total_ms,
             egress_mb=egress_mb,
-            is_snapshot=(source_kind in {"image_download", "rtsps_micro_probe"}),
+            is_snapshot=(
+                source_kind
+                in {"image_download", "history_snapshot", "cached_snapshot", "rtsps_micro_probe"}
+            ),
             overlay_b64=overlay_b64,
             camera_state=runtime.state_machine.state.value,
             person_count=last_count,
@@ -783,13 +837,94 @@ class MultiHomeVisionRuntime:
                 now_ms=now_ms,
             )
 
-        return ProcessedJobSummary(
-            job_id=job.job_id,
-            camera_id=job.camera_id,
-            frames_processed=len(frames),
-            events_emitted=len(emitted),
-            final_camera_state=runtime.state_machine.state.value,
+        return (
+            ProcessedJobSummary(
+                job_id=job.job_id,
+                camera_id=job.camera_id,
+                frames_processed=len(frames),
+                events_emitted=len(emitted),
+                final_camera_state=runtime.state_machine.state.value,
+            ),
+            diag_note,
         )
+
+    async def ingest_single_bgr_frame(
+        self,
+        *,
+        home_id: str,
+        camera_id: str,
+        frame_bgr: NDArray[np.uint8],
+        source_kind: str = "whep_live_capture",
+    ) -> dict[str, Any]:
+        """Run ONNX pose inference + mandatory face-blur on a live video-only frame and persist preview."""
+        pipeline = await self._sync_home_pipeline(home_id)
+        if camera_id not in pipeline.cameras:
+            pipeline.register_camera(
+                CameraConfig(
+                    camera_id=camera_id,
+                    home_id=home_id,
+                    org_id=pipeline.home_config.org_id,
+                    room_name=camera_id,
+                )
+            )
+        runtime = pipeline.cameras[camera_id]
+        now_ms = self._clock.now_ms()
+        h, w = frame_bgr.shape[:2]
+        vf = VideoFrame(
+            image_bgr=frame_bgr,
+            metadata=FrameMetadata(
+                camera_id=camera_id,
+                home_id=home_id,
+                org_id=pipeline.home_config.org_id,
+                timestamp_ms=now_ms,
+                width=w,
+                height=h,
+                frame_index=0,
+                provider=CameraProvider.RING_PARTNER,
+                has_audio=False,
+            ),
+        )
+        overlay_b64, person_count, infer_ms, total_ms, emitted = await asyncio.to_thread(
+            self._run_frames_sync,
+            pipeline=pipeline,
+            camera_id=camera_id,
+            frames=[vf],
+            from_watch_poll=False,
+        )
+        if overlay_b64 is not None:
+            await self._persist_live_overlay(
+                camera_id=camera_id,
+                home_id=home_id,
+                camera_state=runtime.state_machine.state.value,
+                person_count=person_count,
+                inference_ms=infer_ms,
+                source_kind=source_kind,
+                overlay_jpeg_b64=overlay_b64,
+                now_ms=now_ms,
+            )
+        await self._deliver_telemetry_and_usage(
+            home_id=home_id,
+            org_id=pipeline.home_config.org_id,
+            camera_id=camera_id,
+            events=emitted,
+            frames_count=1,
+            total_infer_ms=total_ms,
+            egress_mb=0.04,
+            is_snapshot=True,
+            overlay_b64=overlay_b64,
+            camera_state=runtime.state_machine.state.value,
+            person_count=person_count,
+            last_infer_ms=infer_ms,
+        )
+        return {
+            "camera_id": camera_id,
+            "camera_state": runtime.state_machine.state.value,
+            "person_count": person_count,
+            "inference_ms": round(infer_ms, 2),
+            "source_kind": source_kind,
+            "overlay_jpeg_b64": overlay_b64,
+            "updated_at_ms": now_ms,
+        }
 
     def _run_frames_sync(
         self,

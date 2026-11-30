@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { AuthenticatedPageGate } from "@/components/AuthGateCard";
+import { WhepLiveStreamPanel } from "@/components/WhepLiveStreamPanel";
 import { useAuth } from "@/context/AuthContext";
 import {
   type CameraSummary,
@@ -45,6 +46,7 @@ export function LiveIngestionClient() {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [liveWhepCam, setLiveWhepCam] = useState<{ id: string; name: string } | null>(null);
 
   const canWrite = Boolean(principal?.can_write);
 
@@ -85,8 +87,8 @@ export function LiveIngestionClient() {
       const res = await runHomeSimulation(activeHomeId, { scenario }, accessToken);
       setNotice(
         scenario === "fall_drill"
-          ? `Fall drill completed (${res.status}) on ${res.camera_id}. Open Incidents to review the face-blurred alert and test acknowledgment.`
-          : `Walk-through check completed (${res.status}) on ${res.camera_id}. Live pose overlay updated below.`
+          ? `Synthetic Fall Drill completed (${res.status}) in isolated sandbox (${res.camera_id}). Open Incidents to review the face-blurred alert and test acknowledgment.`
+          : `Synthetic Walk-Through Drill completed (${res.status}) in isolated sandbox (${res.camera_id}).`
       );
       await Promise.all([loadLiveState(), refreshSession()]);
     } catch (err: unknown) {
@@ -100,13 +102,17 @@ export function LiveIngestionClient() {
     if (!activeHomeId || !accessToken) return;
     setBusy(`probe:${cameraId}`);
     setError(null);
+    setNotice(null);
     try {
       const res = await probeHomeCameraNow(activeHomeId, cameraId, accessToken);
-      setNotice(
-        res.has_live_frame
-          ? `Captured fresh face-blurred snapshot from ${cameraId}.`
-          : `Snapshot probe completed (${res.status}) for ${cameraId}.`
-      );
+      if (res.has_live_frame) {
+        setNotice(`Captured fresh face-blurred snapshot from ${cameraId}.`);
+      } else {
+        setError(
+          res.last_error ||
+            `No cloud snapshot returned yet for ${cameraId}. Click 'Live Camera Stream (WebRTC)' on the camera card to wake it directly.`
+        );
+      }
       await loadLiveState();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Snapshot probe failed.");
@@ -121,7 +127,7 @@ export function LiveIngestionClient() {
     setError(null);
     try {
       const res = await syncHomeRingDevices(activeHomeId, accessToken);
-      setNotice(`Synced ${res.camera_count} Ring camera(s).`);
+      setNotice(`Synced ${res.camera_count} Ring camera(s) and probed initial room snapshots.`);
       await Promise.all([loadLiveState(), refreshSession()]);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Ring sync failed.");
@@ -137,6 +143,7 @@ export function LiveIngestionClient() {
       ? visionDetails.model_name
       : "rtmdet-tiny + rtmpose-s (COCO ONNX)";
   const framesByCam = new Map((data?.live_frames ?? []).map((f) => [f.camera_id, f]));
+  const drillFrames = (data?.live_frames ?? []).filter((f) => f.source_kind.startsWith("drill:"));
 
   return (
     <AuthenticatedPageGate
@@ -180,12 +187,26 @@ export function LiveIngestionClient() {
         {notice && (
           <div className="banner banner-ok" role="status" aria-live="polite">
             {notice}{" "}
-            {notice.includes("Fall drill") && (
+            {notice.includes("Fall Drill") && (
               <Link href="/incidents" style={{ color: "#fff", fontWeight: 700, marginLeft: "0.5rem" }}>
                 Go to Incidents &rarr;
               </Link>
             )}
           </div>
+        )}
+
+        {/* Active Video-Only WebRTC WHEP Live Stream Panel */}
+        {liveWhepCam && activeHomeId && accessToken && (
+          <WhepLiveStreamPanel
+            homeId={activeHomeId}
+            cameraId={liveWhepCam.id}
+            cameraName={liveWhepCam.name}
+            accessToken={accessToken}
+            onFrameIngested={() => {
+              void loadLiveState();
+            }}
+            onClose={() => setLiveWhepCam(null)}
+          />
         )}
 
         {/* 4-Stage Real-Time Pipeline Status */}
@@ -240,69 +261,27 @@ export function LiveIngestionClient() {
           </div>
         </div>
 
-        {/* Interactive Pipeline Verification Controls */}
-        {canWrite && (
-          <div className="card">
-            <div className="card-header-row">
-              <h2>Interactive Ingestion &amp; End-to-End Pipeline Drills</h2>
-              <span className="small-dim">Safe general-wellness drills &mdash; never calls 911</span>
-            </div>
-            <p className="muted" style={{ marginTop: 0 }}>
-              Verify the live Postgres queue, 17-keypoint pose tracker, face-blurring, and state
-              machine right now &mdash; even before someone walks in front of a physical camera.
-            </p>
-            <div className="inline-actions">
-              <button
-                type="button"
-                id="ing-walkthrough-btn"
-                className="btn btn-primary btn-sm"
-                onClick={() => handleSimulation("walk_through")}
-                disabled={busy !== null}
-              >
-                {busy === "walk_through" ? "Running Walk-Through..." : "Run Live Walk-Through Check"}
-              </button>
-              <button
-                type="button"
-                id="ing-fall-drill-btn"
-                className="btn btn-accent btn-sm"
-                onClick={() => handleSimulation("fall_drill")}
-                disabled={busy !== null}
-              >
-                {busy === "fall_drill" ? "Running Fall Drill..." : "Run Safe Fall Drill"}
-              </button>
-              {(data?.ring_accounts.length ?? 0) > 0 && (
-                <button
-                  type="button"
-                  id="ing-sync-ring-btn"
-                  className="btn btn-secondary btn-sm"
-                  onClick={handleSyncRing}
-                  disabled={busy !== null}
-                >
-                  {busy === "ring-sync" ? "Syncing..." : "Sync Shared Ring Cameras"}
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-
         {/* Live Face-Blurred Pose Overlay Feed */}
         <div className="card">
           <div className="card-header-row">
-            <h2>Live Face-Blurred Pose Overlays ({cameras.length})</h2>
-            <span className="small-dim">Skeleton + ankle ground-contact + perspective zones</span>
+            <h2>Synced Camera Feeds &amp; Pose Overlays ({cameras.length})</h2>
+            <span className="small-dim">
+              Zones are optional for live video &mdash; add zones anytime to suppress bed/couch false alarms
+            </span>
           </div>
 
           {cameras.length === 0 ? (
             <div className="frame-placeholder">
               <span>
-                No cameras yet. Click <strong>Run Live Walk-Through Check</strong> above or share a
-                camera in the Ring app to watch live pose overlays appear here.
+                No cameras synced yet. Share cameras in the Ring app or click{" "}
+                <strong>Sync Shared Ring Cameras</strong> below.
               </span>
             </div>
           ) : (
             <div className="camera-grid">
               {cameras.map((cam) => {
                 const frame = framesByCam.get(cam.camera_id);
+                const isStreamingThis = liveWhepCam?.id === cam.camera_id;
                 return (
                   <article key={cam.camera_id} className="pipeline-step">
                     {frame ? (
@@ -313,7 +292,10 @@ export function LiveIngestionClient() {
                       />
                     ) : (
                       <div className="frame-placeholder">
-                        <span>Awaiting first motion webhook or snapshot probe</span>
+                        <span>
+                          No frame captured yet &mdash; click <strong>Live Stream (WebRTC)</strong> or{" "}
+                          <strong>Probe Snapshot</strong> below
+                        </span>
                       </div>
                     )}
                     <div
@@ -334,20 +316,40 @@ export function LiveIngestionClient() {
                         </>
                       ) : (
                         <>
-                          Provider: {cam.provider} &bull; Power: {cam.power_source}
+                          Provider: {cam.provider} &bull; Power: {cam.power_source} &bull; Zones:{" "}
+                          {cam.zones.length}
                         </>
                       )}
                     </div>
                     {canWrite && (
                       <div className="inline-actions" style={{ marginTop: "0.6rem" }}>
+                        {cam.provider === "ring_partner" && (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() =>
+                              setLiveWhepCam(
+                                isStreamingThis ? null : { id: cam.camera_id, name: cam.room_name }
+                              )
+                            }
+                          >
+                            {isStreamingThis ? "Close Live Stream" : "Live Stream (WebRTC)"}
+                          </button>
+                        )}
                         <button
                           type="button"
                           className="btn btn-secondary btn-sm"
                           onClick={() => handleProbe(cam.camera_id)}
                           disabled={busy !== null}
                         >
-                          {busy === `probe:${cam.camera_id}` ? "Probing..." : "Probe Live Snapshot"}
+                          {busy === `probe:${cam.camera_id}` ? "Probing..." : "Probe Snapshot"}
                         </button>
+                        <Link
+                          href={`/setup/zones?camera=${encodeURIComponent(cam.camera_id)}`}
+                          className="btn btn-secondary btn-sm"
+                        >
+                          Zones ({cam.zones.length})
+                        </Link>
                       </div>
                     )}
                   </article>
@@ -356,6 +358,56 @@ export function LiveIngestionClient() {
             </div>
           )}
         </div>
+
+        {/* Synthetic Drill Controls (Isolated from Real Cameras) */}
+        {canWrite && (
+          <div className="card">
+            <div className="card-header-row">
+              <h2>Synthetic Safety Drills (Isolated Sandbox)</h2>
+              <span className="small-dim">
+                Uses a synthetic test stick-figure &mdash; never overwrites real Ring cameras or calls 911
+              </span>
+            </div>
+            <div className="inline-actions">
+              {(data?.ring_accounts.length ?? 0) > 0 && (
+                <button
+                  type="button"
+                  id="ing-sync-ring-btn"
+                  className="btn btn-primary btn-sm"
+                  onClick={handleSyncRing}
+                  disabled={busy !== null}
+                >
+                  {busy === "ring-sync" ? "Syncing..." : "Sync Shared Ring Cameras"}
+                </button>
+              )}
+              <button
+                type="button"
+                id="ing-walkthrough-btn"
+                className="btn btn-secondary btn-sm"
+                onClick={() => handleSimulation("walk_through")}
+                disabled={busy !== null}
+              >
+                {busy === "walk_through" ? "Running..." : "Run Synthetic Walk-Through"}
+              </button>
+              <button
+                type="button"
+                id="ing-fall-drill-btn"
+                className="btn btn-accent btn-sm"
+                onClick={() => handleSimulation("fall_drill")}
+                disabled={busy !== null}
+              >
+                {busy === "fall_drill" ? "Running..." : "Run Synthetic Fall Drill"}
+              </button>
+            </div>
+            {drillFrames.length > 0 && drillFrames[0] && (
+              <div className="small-dim" style={{ marginTop: "0.6rem" }}>
+                Last sandbox drill: <code>{drillFrames[0].source_kind}</code> &bull; State:{" "}
+                <strong>{drillFrames[0].camera_state}</strong> at{" "}
+                {fmtTime(drillFrames[0].updated_at_ms)}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Vision Jobs & Telemetry Stream */}
         <div className="two-col-layout">

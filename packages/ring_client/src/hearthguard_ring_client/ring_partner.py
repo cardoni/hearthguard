@@ -8,9 +8,12 @@ here with explicit `TODO(verify)` markers so zero assumptions leak into business
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import uuid
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import structlog
@@ -61,6 +64,7 @@ class RingHistoryEvent(BaseModel):
     event_type: str
     sub_type: str = "motion"
     timestamp_ms: int
+    end_timestamp_ms: int | None = None
     component_ids: list[str] = Field(default_factory=list)
 
 
@@ -242,6 +246,13 @@ class RingPartnerClient:
             url = f"{url}?component_id={component_id}"
         return url
 
+    USER_AGENT = "HearthGuard/0.1.0"
+
+    @staticmethod
+    def _hardware_id_for(seed: str) -> str:
+        """Deterministic UUID5 required by Ring Partner API WAF (`Hardware_Id` header)."""
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"hearthguard:{seed}"))
+
     async def _request_with_backoff(
         self,
         method: str,
@@ -254,7 +265,17 @@ class RingPartnerClient:
         content: bytes | str | None = None,
         params: dict[str, Any] | None = None,
     ) -> httpx.Response:
-        req_headers = dict(headers or {})
+        hw_seed = (
+            hashlib.sha256(access_token.encode("utf-8")).hexdigest()[:16]
+            if access_token
+            else str((data or {}).get("client_id") or "hearthguard-partner-backend")
+        )
+        req_headers: dict[str, str] = {
+            "User-Agent": self.USER_AGENT,
+            "Hardware_Id": self._hardware_id_for(hw_seed),
+        }
+        if headers:
+            req_headers.update(headers)
         if access_token is not None:
             req_headers["Authorization"] = f"Bearer {access_token}"
 
@@ -554,9 +575,13 @@ class RingPartnerClient:
             else:
                 power = PowerSource.UNKNOWN
 
-            online = str(
-                status_attrs.get("online_status") or attrs.get("online_status") or "online"
-            ).lower()
+            online_bool = status_attrs.get("online")
+            if isinstance(online_bool, bool):
+                online = "online" if online_bool else "offline"
+            else:
+                online = str(
+                    status_attrs.get("online_status") or attrs.get("online_status") or "online"
+                ).lower()
             has_plan = bool(status_attrs.get("has_active_plan", attrs.get("has_active_plan", True)))
             motion_enabled = bool(
                 config_attrs.get(
@@ -611,16 +636,11 @@ class RingPartnerClient:
         *,
         since_ms: int | None = None,
     ) -> list[RingHistoryEvent]:
-        """Poll GET /v1/history/devices/{id}/events (fallback if staging suppresses webhooks)."""
-        params: dict[str, Any] = {}
-        if since_ms is not None:
-            # TODO(verify): Confirm exact query parameter name (`since` / `start_time`) in Phase 1 probe.
-            params["since_ms"] = since_ms
+        """Poll GET /v1/history/devices/{id}/events (newest-first JSON:API, client-filtered by `since_ms`)."""
         resp = await self._request_with_backoff(
             "GET",
             self.build_history_events_url(device_id),
             access_token=access_token,
-            params=params or None,
         )
         resp.raise_for_status()
         body = resp.json()
@@ -630,21 +650,51 @@ class RingPartnerClient:
             if not isinstance(ev, dict):
                 continue
             attrs = ev.get("attributes") or {}
-            ts_ms = int(attrs.get("timestamp") or ev.get("timestamp") or 0)
+            ts_ms = int(attrs.get("start") or attrs.get("timestamp") or ev.get("timestamp") or 0)
             if since_ms is not None and ts_ms <= since_ms:
                 continue
+            raw_end = attrs.get("end")
+            end_ms = int(raw_end) if isinstance(raw_end, (int, float)) else None
+            raw_item_type = str(ev.get("type") or "").strip()
+            ev_type = (
+                str(attrs.get("event_type") or "motion")
+                if raw_item_type in ("", "history-events", "history_events")
+                else str(raw_item_type)
+            )
             events.append(
                 RingHistoryEvent(
                     event_id=str(ev.get("id") or f"{device_id}:{ts_ms}"),
                     device_id=device_id,
-                    event_type=str(ev.get("type") or attrs.get("event_type") or "motion_detected"),
+                    event_type=ev_type,
                     sub_type=str(attrs.get("sub_type") or "motion"),
                     timestamp_ms=ts_ms,
+                    end_timestamp_ms=end_ms,
                     component_ids=[str(c) for c in (attrs.get("component_ids") or [])],
                 )
             )
         events.sort(key=lambda e: e.timestamp_ms)
         return events
+
+    async def _follow_media_redirect(
+        self, resp: httpx.Response, *, access_token: str
+    ) -> httpx.Response:
+        """Follow Ring's 303 See Other pre-signed `/v1/download?...` redirect without leaking tokens off-host."""
+        if resp.status_code not in (301, 302, 303, 307, 308):
+            return resp
+        location = (resp.headers.get("Location") or "").strip()
+        if not location:
+            return resp
+        if location.startswith("/"):
+            target_url = f"{self.base_url}{location}"
+            same_host = True
+        else:
+            target_url = location
+            same_host = (
+                urlsplit(target_url).netloc.lower() == urlsplit(self.base_url).netloc.lower()
+            )
+        if same_host:
+            return await self._request_with_backoff("GET", target_url, access_token=access_token)
+        return await self._client.get(target_url, headers={"User-Agent": self.USER_AGENT})
 
     async def download_snapshot(
         self,
@@ -654,11 +704,10 @@ class RingPartnerClient:
         timestamp_ms: int,
         component_id: str | None = None,
     ) -> bytes | None:
-        """POST /v1/devices/{id}/media/image/download; returns None cleanly on 404 (no recording)."""
+        """POST /v1/devices/{id}/media/image/download (+ 303 Location GET); returns None on 404."""
         body: dict[str, Any] = {"type": "at_timestamp", "timestamp": timestamp_ms}
         if component_id is not None:
-            # §3 multi-camera rule: send `components` array with exactly one entry on every download
-            body["components"] = [component_id]
+            body["components"] = [{"component_id": str(component_id)}]
 
         resp = await self._request_with_backoff(
             "POST",
@@ -666,6 +715,9 @@ class RingPartnerClient:
             access_token=access_token,
             json_body=body,
         )
+        if resp.status_code == 404:
+            return None
+        resp = await self._follow_media_redirect(resp, access_token=access_token)
         if resp.status_code == 404:
             return None
         resp.raise_for_status()
@@ -702,7 +754,9 @@ class RingPartnerClient:
         )
 
     async def delete_whep_session(self, access_token: str, session_url: str) -> None:
-        """Close an open WHEP session via HTTP DELETE."""
+        """Close an open WHEP session via HTTP DELETE (strictly restricted to Ring API host)."""
+        if urlsplit(session_url).netloc.lower() != urlsplit(self.base_url).netloc.lower():
+            raise ValueError("Refusing to send Ring credentials to non-Ring WHEP session URL")
         resp = await self._request_with_backoff(
             "DELETE",
             session_url,
@@ -726,13 +780,14 @@ class RingPartnerClient:
             "end_timestamp": end_ms,
         }
         if component_id is not None:
-            payload["components"] = [component_id]
+            payload["components"] = [{"component_id": str(component_id)}]
         resp = await self._request_with_backoff(
             "POST",
             self.build_clip_download_url(device_id),
             access_token=access_token,
             json_body=payload,
         )
+        resp = await self._follow_media_redirect(resp, access_token=access_token)
         resp.raise_for_status()
         return bytes(resp.content)
 

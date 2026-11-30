@@ -4,13 +4,21 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Protocol
 
 import cv2
 import numpy as np
 from numpy.typing import NDArray
 
-from hearthguard_core.schemas import BoundingBox, TrackedPerson
+from hearthguard_core.schemas import BoundingBox, Pose17
+
+
+class _HasBboxAndPose(Protocol):
+    @property
+    def bbox(self) -> BoundingBox: ...
+
+    @property
+    def pose(self) -> Pose17 | None: ...
 
 
 def _clip_box_to_pixels(
@@ -27,7 +35,7 @@ def _clip_box_to_pixels(
 
 def blur_faces_in_frame(
     frame_bgr: NDArray[np.uint8],
-    persons: Sequence[TrackedPerson],
+    persons: Sequence[_HasBboxAndPose],
     *,
     blur_sigma: float = 15.0,
 ) -> NDArray[np.uint8]:
@@ -65,7 +73,7 @@ def blur_faces_in_frame(
 
 def encode_blurred_jpeg_b64(
     frame_bgr: NDArray[np.uint8],
-    persons: Sequence[TrackedPerson],
+    persons: Sequence[_HasBboxAndPose],
     *,
     blur_faces: bool = True,
     jpeg_quality: int = 80,
@@ -86,10 +94,13 @@ def _get_haar_face_classifier() -> Any:
     if _HAAR_CLASSIFIER is not None:
         return _HAAR_CLASSIFIER
     cv2_any: Any = cv2
+    cascade_cls = getattr(cv2_any, "CascadeClassifier", None)
+    if cascade_cls is None:
+        return None
     cascade_dir = str(getattr(getattr(cv2_any, "data", None), "haarcascades", ""))
     if not cascade_dir:
         return None
-    clf = cv2_any.CascadeClassifier(f"{cascade_dir}haarcascade_frontalface_default.xml")
+    clf = cascade_cls(f"{cascade_dir}haarcascade_frontalface_default.xml")
     if clf.empty():
         return None
     _HAAR_CLASSIFIER = clf

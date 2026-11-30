@@ -29,6 +29,8 @@ from typing import Any, Literal
 from urllib.parse import parse_qs
 from uuid import uuid4
 
+import cv2
+import numpy as np
 import structlog
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -94,7 +96,12 @@ from hearthguard_ring_client.auth import (
     generate_pkce_pair,
     verify_ring_webhook_signature,
 )
-from hearthguard_ring_client.ring_partner import RingPartnerClient, parse_ring_webhook_payload
+from hearthguard_ring_client.ring_partner import (
+    RingPartnerClient,
+    assert_sdp_video_only,
+    parse_ring_webhook_payload,
+)
+from hearthguard_ring_client.source import VideoOnlyViolationError
 
 logger = structlog.get_logger(__name__)
 
@@ -202,6 +209,18 @@ class HomeUpdateRequest(BaseModel):
 class SimulationRunRequest(BaseModel):
     camera_id: str | None = Field(default=None, max_length=128)
     scenario: Literal["walk_through", "fall_drill"] = "walk_through"
+
+
+class WhepOfferRequest(BaseModel):
+    offer_sdp: str = Field(min_length=10, max_length=65536)
+
+
+class WhepDeleteRequest(BaseModel):
+    session_url: str = Field(min_length=8, max_length=2048)
+
+
+class FrameIngestRequest(BaseModel):
+    frame_jpeg_b64: str = Field(min_length=32, max_length=4_000_000)
 
 
 @dataclass
@@ -920,7 +939,11 @@ def create_app(
         now_ms = active_clock.now_ms()
 
         job_type: str | None = None
-        if event_type == "motion_detected" and sub_type == "human" and camera_id is not None:
+        if (
+            event_type == "motion_detected"
+            and sub_type in ("human", "motion", "")
+            and camera_id is not None
+        ):
             job_type = "motion_human"
 
         entitlement_blocked = False
@@ -1485,6 +1508,9 @@ def create_app(
                     )
                     session.add(row)
                 else:
+                    row.home_id = tok.home_id
+                    row.ring_account_id = ring_account_id
+                    row.provider = "ring_partner"
                     row.room_name = cam.name
                     row.power_source = cam.power_source.value
                     row.online_status = cam.online_status
@@ -1495,6 +1521,9 @@ def create_app(
                     row.warnings_json = json.dumps(cam.onboarding_warnings)
                     row.last_seen_at_ms = now_ms
                     row.updated_at_ms = now_ms
+                stale_drill = await session.get(CameraLiveFrameRow, cam.device_id)
+                if stale_drill is not None and stale_drill.source_kind.startswith("drill:"):
+                    await session.delete(stale_drill)
                 results.append(cam.model_dump(mode="json"))
         return results
 
@@ -1510,11 +1539,13 @@ def create_app(
     async def list_home_cameras(home_id: str) -> dict[str, Any]:
         await _ensure_schema()
         async with active_db.session() as session:
-            rows = (
-                (await session.execute(select(CameraRow).where(CameraRow.home_id == home_id)))
-                .scalars()
-                .all()
+            rows = list(
+                (
+                    await session.execute(select(CameraRow).where(CameraRow.home_id == home_id))
+                ).scalars()
             )
+        has_real_ring = any(r.provider == "ring_partner" for r in rows)
+        visible_rows = [r for r in rows if r.provider == "ring_partner"] if has_real_ring else rows
         return {
             "home_id": home_id,
             "cameras": [
@@ -1530,7 +1561,7 @@ def create_app(
                     "zones": json.loads(r.zones_json),
                     "warnings": json.loads(r.warnings_json),
                 }
-                for r in rows
+                for r in visible_rows
             ],
         }
 
@@ -2637,7 +2668,7 @@ def create_app(
 
     @app.post("/v1/homes/{home_id}/ring/sync", dependencies=[Depends(require_home_write)])
     async def sync_home_ring_devices(home_id: str) -> dict[str, Any]:
-        """Re-sync all active Ring accounts linked to `home_id`."""
+        """Re-sync all active Ring accounts linked to `home_id` and queue initial snapshot probes."""
         await _ensure_schema()
         async with active_db.session() as session:
             accts = list(
@@ -2656,6 +2687,30 @@ def create_app(
         for acct in accts:
             synced = await _sync_account_devices(acct.ring_account_id)
             all_cams.extend(synced)
+
+        # Trigger immediate initial snapshot probe for online synced cameras lacking a real live frame
+        now_ms = active_clock.now_ms()
+        probe_job_ids: list[str] = []
+        async with active_db.session() as session, session.begin():
+            for cam_dict in all_cams:
+                dev_id = str(cam_dict.get("device_id") or "")
+                if not dev_id or str(cam_dict.get("online_status") or "online") == "offline":
+                    continue
+                existing_lf = await session.get(CameraLiveFrameRow, dev_id)
+                if existing_lf is None or existing_lf.expires_at_ms < now_ms:
+                    jid = await queue.enqueue_job(
+                        session,
+                        home_id=home_id,
+                        camera_id=dev_id,
+                        job_type="snapshot_watch",
+                        payload={"requested_by": "dashboard_probe"},
+                        now_ms=now_ms,
+                    )
+                    probe_job_ids.append(jid)
+        for jid in probe_job_ids[:4]:
+            with contextlib.suppress(Exception):
+                await _await_or_execute_job(jid)
+
         return {
             "home_id": home_id,
             "accounts_synced": len(accts),
@@ -2683,6 +2738,7 @@ def create_app(
                 ).scalars()
             )
             cam_ids = [c.camera_id for c in cam_rows]
+            real_ring_cam_ids = {c.camera_id for c in cam_rows if c.provider == "ring_partner"}
 
             ring_rows = list(
                 (
@@ -2785,6 +2841,7 @@ def create_app(
                 "updated_at_ms": f.updated_at_ms,
             }
             for f in live_frames
+            if not (f.camera_id in real_ring_cam_ids and f.source_kind.startswith("drill:"))
         }
         # Merge any in-memory debug_hub frame if newer
         for cid in cam_ids:
@@ -2924,6 +2981,13 @@ def create_app(
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found in home"
                 )
+            existing_lf = await session.get(CameraLiveFrameRow, camera_id)
+            if (
+                cam.provider == "ring_partner"
+                and existing_lf is not None
+                and existing_lf.source_kind.startswith("drill:")
+            ):
+                await session.delete(existing_lf)
             job_id = await queue.enqueue_job(
                 session,
                 home_id=home_id,
@@ -2936,10 +3000,11 @@ def create_app(
         outcome = await _await_or_execute_job(job_id)
         async with active_db.session() as session:
             lf = await session.get(CameraLiveFrameRow, camera_id)
+        has_real_lf = lf is not None and not lf.source_kind.startswith("drill:")
         return {
             **outcome,
             "camera_id": camera_id,
-            "has_live_frame": lf is not None,
+            "has_live_frame": has_real_lf,
             "live_frame": (
                 {
                     "camera_id": lf.camera_id,
@@ -2950,16 +3015,145 @@ def create_app(
                     "overlay_jpeg_b64": lf.overlay_jpeg_b64,
                     "updated_at_ms": lf.updated_at_ms,
                 }
-                if lf is not None
+                if (lf is not None and has_real_lf)
                 else None
             ),
         }
+
+    @app.post(
+        "/v1/homes/{home_id}/cameras/{camera_id}/whep",
+        dependencies=[Depends(require_home_write)],
+    )
+    async def start_camera_whep_stream(
+        home_id: str, camera_id: str, body: WhepOfferRequest
+    ) -> dict[str, str]:
+        """Start a strictly video-only WebRTC WHEP live stream (CA Penal Code §632 enforced)."""
+        await _ensure_schema()
+        try:
+            assert_sdp_video_only(body.offer_sdp)
+        except VideoOnlyViolationError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+        async with active_db.session() as session:
+            cam = await session.get(CameraRow, camera_id)
+        if cam is None or cam.home_id != home_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found in home"
+            )
+        if not cam.ring_account_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Camera is not linked to an active Ring account",
+            )
+        comp_ids = json.loads(cam.component_ids_json) if cam.component_ids_json else []
+        comp_id = str(comp_ids[0]) if len(comp_ids) > 1 else None
+
+        tok = await refresher.read_access_token(cam.ring_account_id)
+        try:
+            sess = await active_ring_client.create_whep_session(
+                tok.access_token,
+                camera_id,
+                offer_sdp=body.offer_sdp,
+                component_id=comp_id,
+            )
+        except RingUnauthorizedError:
+            recovery = await refresher.recover_after_401(
+                cam.ring_account_id, failed_token_version=tok.token_version
+            )
+            if (
+                recovery.status not in (RefreshStatus.ROTATED, RefreshStatus.ALREADY_ROTATED)
+                or not recovery.access_token
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Ring account requires re-authentication",
+                ) from None
+            sess = await active_ring_client.create_whep_session(
+                recovery.access_token,
+                camera_id,
+                offer_sdp=body.offer_sdp,
+                component_id=comp_id,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Ring WHEP live view failed: {exc}",
+            ) from exc
+
+        return {
+            "camera_id": camera_id,
+            "answer_sdp": sess.answer_sdp,
+            "session_url": sess.session_url,
+        }
+
+    @app.delete(
+        "/v1/homes/{home_id}/cameras/{camera_id}/whep",
+        dependencies=[Depends(require_home_write)],
+    )
+    async def close_camera_whep_stream(
+        home_id: str, camera_id: str, body: WhepDeleteRequest
+    ) -> dict[str, str]:
+        """Close an active video-only WebRTC WHEP live stream."""
+        await _ensure_schema()
+        async with active_db.session() as session:
+            cam = await session.get(CameraRow, camera_id)
+        if cam is None or cam.home_id != home_id or not cam.ring_account_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found in home"
+            )
+        tok = await refresher.read_access_token(cam.ring_account_id)
+        try:
+            await active_ring_client.delete_whep_session(tok.access_token, body.session_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.info("whep_session_close_warning", camera_id=camera_id, error=str(exc))
+        return {"status": "closed", "camera_id": camera_id}
+
+    @app.post(
+        "/v1/homes/{home_id}/cameras/{camera_id}/ingest-frame",
+        dependencies=[Depends(require_home_write)],
+    )
+    async def ingest_live_camera_frame(
+        home_id: str, camera_id: str, body: FrameIngestRequest
+    ) -> dict[str, Any]:
+        """Run ONNX pose detection + mandatory face-blur on a live video-only WHEP frame & persist preview."""
+        await _ensure_schema()
+        async with active_db.session() as session:
+            cam = await session.get(CameraRow, camera_id)
+        if cam is None or cam.home_id != home_id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found in home"
+            )
+        raw_b64 = body.frame_jpeg_b64.strip()
+        if "," in raw_b64 and raw_b64.startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[1]
+        try:
+            jpeg_bytes = base64.b64decode(raw_b64, validate=True)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid base64 image payload"
+            ) from exc
+        arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if bgr is None or bgr.size == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="Could not decode JPEG frame"
+            )
+        rt = _get_embedded_vision()
+        live_frame = await rt.ingest_single_bgr_frame(
+            home_id=home_id,
+            camera_id=camera_id,
+            frame_bgr=np.asarray(bgr, dtype=np.uint8),
+            source_kind="whep_live_capture",
+        )
+        return {"status": "ok", "live_frame": live_frame}
 
     @app.post("/v1/homes/{home_id}/simulate", dependencies=[Depends(require_home_write)])
     async def run_home_pipeline_simulation(
         home_id: str, body: SimulationRunRequest
     ) -> dict[str, Any]:
-        """Run an end-to-end `walk_through` or `fall_drill` simulation through queue + VisionPipeline."""
+        """Run an end-to-end `walk_through` or `fall_drill` simulation on a dedicated sandbox camera."""
         await _ensure_schema()
         now_ms = active_clock.now_ms()
         async with active_db.session() as session, session.begin():
@@ -2977,36 +3171,28 @@ def create_app(
             cam: CameraRow | None = None
             if body.camera_id:
                 cand = await session.get(CameraRow, body.camera_id)
-                if cand is not None and cand.home_id == home_id:
+                if cand is not None and cand.home_id == home_id and cand.provider != "ring_partner":
                     cam = cand
             if cam is None:
-                first_cam = (
-                    await session.execute(
-                        select(CameraRow)
-                        .where(CameraRow.home_id == home_id)
-                        .order_by(CameraRow.created_at_ms.asc())
-                        .limit(1)
-                    )
-                ).scalar_one_or_none()
-                cam = first_cam
-            if cam is None:
                 demo_cid = f"cam_demo_{home_id[:20]}"
-                cam = CameraRow(
-                    camera_id=demo_cid,
-                    home_id=home_id,
-                    org_id=home.org_id,
-                    room_name="Living Room (Demo)",
-                    provider="replay_file",
-                    power_source="wired",
-                    online_status="online",
-                    has_active_plan=True,
-                    motion_events_enabled=True,
-                    recording_access_enabled=True,
-                    created_at_ms=now_ms,
-                    updated_at_ms=now_ms,
-                )
-                session.add(cam)
-                await session.flush()
+                cam = await session.get(CameraRow, demo_cid)
+                if cam is None:
+                    cam = CameraRow(
+                        camera_id=demo_cid,
+                        home_id=home_id,
+                        org_id=home.org_id,
+                        room_name="Synthetic Drill Sandbox",
+                        provider="replay_file",
+                        power_source="wired",
+                        online_status="online",
+                        has_active_plan=True,
+                        motion_events_enabled=True,
+                        recording_access_enabled=True,
+                        created_at_ms=now_ms,
+                        updated_at_ms=now_ms,
+                    )
+                    session.add(cam)
+                    await session.flush()
 
             target_cam_id = cam.camera_id
             target_room = cam.room_name

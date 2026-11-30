@@ -540,6 +540,7 @@ export async function probeHomeCameraNow(
 ): Promise<{
   job_id: string;
   status: string;
+  last_error: string | null;
   camera_id: string;
   has_live_frame: boolean;
   live_frame: LiveCameraFrame | null;
@@ -557,6 +558,7 @@ export async function probeHomeCameraNow(
   return (await res.json()) as {
     job_id: string;
     status: string;
+    last_error: string | null;
     camera_id: string;
     has_live_frame: boolean;
     live_frame: LiveCameraFrame | null;
@@ -900,4 +902,61 @@ export async function recordHomeConsent(
     throw new Error(await parseError(res, "Failed to record consent"));
   }
   return (await res.json()) as { consent_id: string };
+}
+
+export async function startCameraWhepStream(
+  homeId: string,
+  cameraId: string,
+  offerSdp: string,
+  accessToken: string
+): Promise<{ camera_id: string; answer_sdp: string; session_url: string }> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/cameras/${encodeURIComponent(cameraId)}/whep`,
+    {
+      method: "POST",
+      headers: authHeaders(accessToken),
+      body: JSON.stringify({ offer_sdp: offerSdp }),
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to open Ring WebRTC live stream"));
+  }
+  return (await res.json()) as { camera_id: string; answer_sdp: string; session_url: string };
+}
+
+export async function closeCameraWhepStream(
+  homeId: string,
+  cameraId: string,
+  sessionUrl: string,
+  accessToken: string
+): Promise<void> {
+  await fetch(
+    `${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/cameras/${encodeURIComponent(cameraId)}/whep`,
+    {
+      method: "DELETE",
+      headers: authHeaders(accessToken),
+      body: JSON.stringify({ session_url: sessionUrl }),
+    }
+  ).catch(() => {});
+}
+
+export async function ingestLiveCameraFrame(
+  homeId: string,
+  cameraId: string,
+  frameJpegB64: string,
+  accessToken: string
+): Promise<LiveCameraFrame> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/cameras/${encodeURIComponent(cameraId)}/ingest-frame`,
+    {
+      method: "POST",
+      headers: authHeaders(accessToken),
+      body: JSON.stringify({ frame_jpeg_b64: frameJpegB64 }),
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to run pose detection on live frame"));
+  }
+  const data = (await res.json()) as { status: string; live_frame: LiveCameraFrame };
+  return data.live_frame;
 }

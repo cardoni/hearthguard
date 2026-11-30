@@ -51,7 +51,11 @@ def render_pose_overlay_bgr(
     blur_faces: bool = True,
 ) -> NDArray[np.uint8]:
     """Render an annotated debug frame with zones, COCO skeleton, ground contact, and HUD."""
-    canvas = blur_faces_in_frame(frame_bgr, result.tracks) if blur_faces else frame_bgr.copy()
+    if blur_faces:
+        blurred_once = blur_faces_in_frame(frame_bgr, result.tracks)
+        canvas = blur_faces_in_frame(blurred_once, result.inference.persons)
+    else:
+        canvas = frame_bgr.copy()
     h, w = canvas.shape[:2]
 
     # 1. Draw configured zone polygons

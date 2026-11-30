@@ -274,3 +274,151 @@ async def test_fall_drill_simulation_dashboard_incident_ack_and_care_crud() -> N
         ).status_code == 200
 
     await db.dispose()
+
+
+async def test_ring_303_redirect_history_snapshot_whep_and_drill_isolation() -> None:
+    import cv2
+
+    clock = SimulatedClock(start_ms=1_764_460_800_000)
+    db = DatabaseManager("sqlite+aiosqlite:///:memory:")
+    await db.create_schema()
+
+    cipher = TokenCipher.from_b64_keyring({"k1": generate_encryption_key_b64()}, primary_kid="k1")
+    hmac_secret = "ring_wh_hmac_303_test"
+    fake_ring = FakeRingPartnerServer(clock=clock)
+    fake_ring.enforce_waf_headers = True  # Require User-Agent + Hardware_Id on every Ring call
+    fake_ring.snapshot_mode = "history_only"  # 404 at now_ms; 303 -> /v1/download on history clip
+
+    ring_http = httpx.AsyncClient(transport=fake_ring.as_httpx_transport())
+    ring_client = RingPartnerClient(
+        rtsps_base_url="rtsps://127.0.0.1:65530",
+        http_client=ring_http,
+        max_retries=1,
+        base_backoff_sec=0.01,
+    )
+    auth_cfg = RingAuthConfig(
+        client_id="ring_cid_mvp",
+        client_secret="ring_csec_mvp",
+        redirect_uri="https://app.example.com/auth/ring/callback",
+        scopes=["devices.read", "video.read"],
+    )
+    app = create_app(
+        webhook_hmac_secret=hmac_secret,
+        internal_api_key="int_303",
+        admin_api_key="adm_303",
+        public_web_base_url="https://hearthguard.fly.dev",
+        db=db,
+        cipher=cipher,
+        ring_client=ring_client,
+        auth_config=auth_cfg,
+        clock=clock,
+    )
+    adm = {"Authorization": "Bearer adm_303"}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://backend.local"
+    ) as api:
+        r_tok = await api.post(
+            "/auth/ring/token",
+            json={"code": "ring_oneway_code_ok", "client_id": "ring_cid_mvp"},
+        )
+        assert r_tok.status_code == 200
+        ring_acct_id = r_tok.json()["ring_account_id"]
+        hid = r_tok.json()["home_id"]
+        t_str = str(clock.now_ms())
+        nonce = compute_ring_account_link_nonce(
+            ring_account_id=ring_acct_id, time_str=t_str, hmac_secret=hmac_secret
+        )
+        assert (
+            await api.post(
+                "/auth/ring/link/complete",
+                json={"nonce": nonce, "time": t_str},
+                headers={"Accept": "application/json"},
+            )
+        ).status_code == 200
+
+        cams = (await api.get(f"/v1/homes/{hid}/cameras", headers=adm)).json()["cameras"]
+        cam_id = str(cams[0]["camera_id"])
+
+        # Seed real Ring Event History row (`type: history-events`, `attributes.start` / `end`)
+        fake_ring.history_events[cam_id] = [
+            {
+                "type": "history-events",
+                "id": "hist_real_01",
+                "attributes": {
+                    "event_type": "motion",
+                    "is_third_party_reviewed": False,
+                    "start": clock.now_ms() - 120_000,
+                    "end": clock.now_ms() - 95_000,
+                },
+            }
+        ]
+
+        # 1. Probe camera -> 404 at now_ms falls back to history event -> follows 303 redirect -> saves real frame
+        r_probe = await api.post(f"/v1/homes/{hid}/cameras/{cam_id}/probe", headers=adm)
+        assert r_probe.status_code == 200
+        pj = r_probe.json()
+        assert pj["has_live_frame"] is True
+        assert pj["live_frame"]["source_kind"] == "history_snapshot"
+
+        # 2. Running synthetic drill stays isolated to cam_demo_* and never pollutes real Ring camera list or frame
+        r_sim = await api.post(
+            f"/v1/homes/{hid}/simulate", json={"scenario": "walk_through"}, headers=adm
+        )
+        assert r_sim.status_code == 200
+        assert r_sim.json()["camera_id"].startswith("cam_demo_")
+        cams_after = (await api.get(f"/v1/homes/{hid}/cameras", headers=adm)).json()["cameras"]
+        assert all(c["provider"] == "ring_partner" for c in cams_after)
+
+        # 3. Video-only WHEP live stream rejects audio SDP (CA §632), opens video SDP, and closes cleanly
+        r_bad_whep = await api.post(
+            f"/v1/homes/{hid}/cameras/{cam_id}/whep",
+            json={
+                "offer_sdp": "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+            },
+            headers=adm,
+        )
+        assert r_bad_whep.status_code == 400
+
+        r_whep = await api.post(
+            f"/v1/homes/{hid}/cameras/{cam_id}/whep",
+            json={"offer_sdp": "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n"},
+            headers=adm,
+        )
+        assert r_whep.status_code == 200
+        session_url = r_whep.json()["session_url"]
+        assert "m=video" in r_whep.json()["answer_sdp"]
+        assert len(fake_ring.open_whep_sessions) == 1
+
+        # Refuses off-host session_url to protect Ring Bearer token
+        r_evil_del = await api.request(
+            "DELETE",
+            f"/v1/homes/{hid}/cameras/{cam_id}/whep",
+            json={"session_url": "https://evil.example.com/steal"},
+            headers=adm,
+        )
+        assert r_evil_del.status_code == 400
+
+        r_del = await api.request(
+            "DELETE",
+            f"/v1/homes/{hid}/cameras/{cam_id}/whep",
+            json={"session_url": session_url},
+            headers=adm,
+        )
+        assert r_del.status_code == 200
+        assert len(fake_ring.open_whep_sessions) == 0
+
+        # 4. Live frame ingest runs VisionPipeline + face-blur and updates CameraLiveFrameRow
+        ok, buf = cv2.imencode(".jpg", np.full((240, 320, 3), 120, dtype=np.uint8))
+        assert ok
+        frame_b64 = base64.b64encode(bytes(buf.tobytes())).decode("ascii")
+        r_ing_frame = await api.post(
+            f"/v1/homes/{hid}/cameras/{cam_id}/ingest-frame",
+            json={"frame_jpeg_b64": f"data:image/jpeg;base64,{frame_b64}"},
+            headers=adm,
+        )
+        assert r_ing_frame.status_code == 200
+        assert r_ing_frame.json()["live_frame"]["source_kind"] == "whep_live_capture"
+
+    await ring_http.aclose()
+    await db.dispose()

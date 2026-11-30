@@ -68,6 +68,7 @@ class FakeRingPartnerServer:
         self._stale_jpeg: bytes = _make_jpeg_bytes(10)
         self.history_events: dict[str, list[dict[str, Any]]] = {}
         self.open_whep_sessions: set[str] = set()
+        self.enforce_waf_headers: bool = False
 
     def seed_account(self, ring_account_id: str) -> tuple[str, str]:
         access = f"at_{secrets.token_hex(8)}"
@@ -173,13 +174,64 @@ class FakeRingPartnerServer:
                 return httpx.Response(200, json={"data": [], "included": []})
             return httpx.Response(200, json=self._devices_payload())
 
+        if getattr(self, "enforce_waf_headers", False):
+            ua = request.headers.get("User-Agent", "")
+            hwid = request.headers.get("Hardware_Id", "")
+            if not ua or "/" not in ua or len(hwid) < 32:
+                return httpx.Response(406, json={"error": "waf_blocked_missing_headers"})
+
+        if path == "/v1/download" and request.method == "GET":
+            self._snapshot_counter += 1
+            return httpx.Response(
+                200,
+                content=_make_jpeg_bytes(self._snapshot_counter + 40),
+                headers={"Content-Type": "image/jpeg"},
+            )
+
         if path.startswith("/v1/history/devices/") and path.endswith("/events"):
+            if "since_ms" in request.url.params:
+                return httpx.Response(400, json={"error": "unsupported_query_param_since_ms"})
             dev_id = path.split("/")[4]
             return httpx.Response(200, json={"data": self.history_events.get(dev_id, [])})
 
         if path.endswith("/media/image/download") and request.method == "POST":
+            try:
+                req_json = json.loads(request.content.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                req_json = {}
+            req_ts = int(req_json.get("timestamp") or 0)
+            comps = req_json.get("components")
+            if comps is not None and (
+                not isinstance(comps, list)
+                or any(not isinstance(c, dict) or "component_id" not in c for c in comps)
+            ):
+                return httpx.Response(400, json={"error": "invalid_components_schema"})
             if self.snapshot_mode == "idle_404":
                 return httpx.Response(404, json={"error": "no_recording_at_timestamp"})
+            if self.snapshot_mode == "history_only":
+                dev_id = path.split("/")[3]
+                evs = self.history_events.get(dev_id, [])
+                matched = any(
+                    int((e.get("attributes") or {}).get("start") or 0)
+                    <= req_ts
+                    <= int((e.get("attributes") or {}).get("end") or 0)
+                    for e in evs
+                )
+                if not matched:
+                    return httpx.Response(404, json={"error": "no_recording_at_now"})
+                return httpx.Response(
+                    303,
+                    headers={
+                        "Location": "/v1/download?security_token=tok_hist&req_type=image_download"
+                    },
+                )
+            if self.snapshot_mode == "redirect_303":
+                return httpx.Response(
+                    303,
+                    headers={
+                        "Location": "/v1/download?security_token=tok_303&req_type=image_download"
+                    },
+                )
             if self.snapshot_mode == "stale":
                 return httpx.Response(
                     200, content=self._stale_jpeg, headers={"Content-Type": "image/jpeg"}
