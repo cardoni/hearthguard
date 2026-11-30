@@ -1,3 +1,5 @@
+import Link from "next/link";
+
 export default function HomePage() {
   return (
     <section aria-labelledby="home-heading">
@@ -5,9 +7,20 @@ export default function HomePage() {
         <h1 id="home-heading">Senior Safety Monitoring &amp; Incident Response</h1>
         <p className="muted">
           HearthGuard detects falls and motionless long lies using video-only computer vision,
-          escalates until a human acknowledges, and protects privacy by blurring faces before
-          storing incident frames.
+          tracks missing expected activity and non-biometric caregiver visits, escalates until a
+          human acknowledges, and protects privacy by blurring faces before storing incident frames.
         </p>
+        <div className="actions-grid two-col">
+          <Link href="/dashboard" className="btn btn-primary">
+            Open Family Dashboard
+          </Link>
+          <Link href="/setup/zones" className="btn btn-secondary">
+            Configure Camera Zones
+          </Link>
+        </div>
+      </div>
+      <div className="card">
+        <h2>Privacy &amp; Safety Guarantees</h2>
         <ul>
           <li>
             <strong>Zero audio capture:</strong> Strictly video-only across RTSPS, WHEP, and
@@ -18,17 +31,10 @@ export default function HomePage() {
             face-blurred frame without auto-acknowledging the alert.
           </li>
           <li>
-            <strong>Human-in-the-loop:</strong> One-tap options to call the resident, call 911,
-            acknowledge, or label a false alarm to continuously improve detection accuracy.
+            <strong>Non-biometric caregiver logs:</strong> Arrival, departure, and duration only —
+            zero facial recognition or behavioral scoring.
           </li>
         </ul>
-      </div>
-      <div className="card">
-        <h2>Responding to an Alert?</h2>
-        <p className="muted">
-          Tap the signed alert link sent via SMS or Push notification to open the live incident
-          review screen (`/ack/&lt;token&gt;`).
-        </p>
       </div>
     </section>
   );

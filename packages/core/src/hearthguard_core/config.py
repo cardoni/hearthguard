@@ -51,10 +51,21 @@ class DetectionThresholds(BaseModel):
     static_person_reject_sec: float = Field(default=180.0, ge=30.0, le=600.0)
     static_person_max_jitter: float = Field(default=0.008, ge=0.001, le=0.05)
 
-    # Home-level occupancy & inactivity rules
+    # Home-level occupancy & inactivity rules (Phase 3 scheduler — config, not code)
     away_confirm_silence_sec: float = Field(default=180.0, ge=30.0, le=900.0)
     away_max_inferred_hours: float = Field(default=6.0, ge=1.0, le=24.0)
     bathroom_max_minutes: float = Field(default=40.0, ge=5.0, le=180.0)
+    morning_deadline_local: str = Field(default="10:00", pattern=r"^\d{2}:\d{2}$")
+    morning_window_start_local: str = Field(default="04:00", pattern=r"^\d{2}:\d{2}$")
+    waking_start_local: str = Field(default="08:00", pattern=r"^\d{2}:\d{2}$")
+    waking_end_local: str = Field(default="21:00", pattern=r"^\d{2}:\d{2}$")
+    max_quiet_hours: float = Field(default=5.0, ge=1.0, le=16.0)
+    night_window_start_local: str = Field(default="22:00", pattern=r"^\d{2}:\d{2}$")
+    night_window_end_local: str = Field(default="06:30", pattern=r"^\d{2}:\d{2}$")
+    night_out_of_bed_max_minutes: float = Field(default=25.0, ge=5.0, le=180.0)
+    device_offline_alert_minutes: float = Field(default=10.0, ge=2.0, le=120.0)
+    webhook_silence_alert_hours: float = Field(default=24.0, ge=2.0, le=72.0)
+    daily_digest_local: str = Field(default="20:00", pattern=r"^\d{2}:\d{2}$")
 
     # Optional VLM second opinion (disabled by default until Partner Agreement verified)
     vlm_enabled: bool = False

@@ -35,6 +35,7 @@ from sqlalchemy import select
 from hearthguard_backend.ack_tokens import AckTokenError, AckTokenSigner
 from hearthguard_backend.deadman import DeadManWatchdog
 from hearthguard_backend.debug_overlay import DEBUG_LIVE_HTML, DebugCameraFrame, DebugFrameHub
+from hearthguard_backend.digest import DailyDigestService
 from hearthguard_backend.incidents import AckAction, IncidentEscalationService
 from hearthguard_backend.notifiers import (
     NotificationDispatcher,
@@ -43,19 +44,26 @@ from hearthguard_backend.notifiers import (
     render_escalation_twiml,
     verify_twilio_signature,
 )
+from hearthguard_backend.scheduler_rules import RoutineRuleEngine
 from hearthguard_backend.token_refresher import RefreshStatus, RingTokenRefresher
+from hearthguard_backend.visits import CaregiverVisitService
 from hearthguard_core.clock import Clock, SystemClock
 from hearthguard_core.crypto import TokenCipher, generate_encryption_key_b64
 from hearthguard_core.db.models import (
+    ActivityAlertRow,
     CameraRow,
+    CaregiverScheduleRow,
+    CaregiverVisitRow,
     ContactRow,
+    DailyDigestRow,
     HomeRow,
+    HomeStateRow,
     IncidentRow,
     TelemetryEventRow,
 )
 from hearthguard_core.db.queue import DurableJobQueue
 from hearthguard_core.db.session import DatabaseManager
-from hearthguard_core.schemas import TelemetryEvent
+from hearthguard_core.schemas import TelemetryEvent, ZonePolygon
 from hearthguard_ring_client.auth import (
     PartnerInitiatedPkceStrategy,
     PkcePair,
@@ -89,6 +97,26 @@ class AckSubmitRequest(BaseModel):
 class DeadManBeatRequest(BaseModel):
     service_name: str = Field(min_length=1, max_length=64)
     details: dict[str, Any] = Field(default_factory=dict)
+
+
+class CameraZonesUpdateRequest(BaseModel):
+    zones: list[ZonePolygon]
+
+
+class ManualAwayRequest(BaseModel):
+    until_ms: int | None = None
+
+
+class CaregiverScheduleCreateRequest(BaseModel):
+    schedule_id: str | None = None
+    label: str = Field(min_length=1, max_length=128)
+    days_of_week: list[int] = Field(default_factory=lambda: [0, 2, 4])
+    start_local_hhmm: str = Field(pattern=r"^\d{2}:\d{2}$")
+    end_local_hhmm: str = Field(pattern=r"^\d{2}:\d{2}$")
+    late_grace_minutes: int = Field(default=20, ge=5, le=120)
+    min_duration_minutes: int = Field(default=60, ge=10, le=720)
+    alert_on_late_or_missed: bool = True
+    enabled: bool = True
 
 
 @dataclass
@@ -247,6 +275,18 @@ def create_app(
         public_api_base_url=api_base,
         clock=active_clock,
     )
+    visit_service = CaregiverVisitService(db=active_db, clock=active_clock)
+    rule_engine = RoutineRuleEngine(
+        db=active_db,
+        dispatcher=active_notifier,
+        visit_service=visit_service,
+        clock=active_clock,
+    )
+    digest_service = DailyDigestService(
+        db=active_db,
+        dispatcher=active_notifier,
+        clock=active_clock,
+    )
     owns_watchdog = watchdog is None
     active_watchdog = watchdog or DeadManWatchdog(
         db=active_db,
@@ -364,7 +404,7 @@ def create_app(
         CORSMiddleware,
         allow_origins=cors_origins,
         allow_credentials=False,
-        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],
     )
 
@@ -372,6 +412,9 @@ def create_app(
     app.state.queue = queue
     app.state.refresher = refresher
     app.state.incidents = incident_service
+    app.state.visits = visit_service
+    app.state.rules = rule_engine
+    app.state.digests = digest_service
     app.state.ack_signer = ack_signer
     app.state.watchdog = active_watchdog
     app.state.debug_hub = debug_hub
@@ -464,6 +507,13 @@ def create_app(
                         payload=payload,
                         now_ms=now_ms,
                     )
+
+        if home_id != "unassigned":
+            await rule_engine.record_webhook_heartbeat(
+                home_id=home_id,
+                event_type=event_type,
+                now_ms=now_ms,
+            )
 
         logger.info(
             "ring_webhook_accepted",
@@ -636,7 +686,255 @@ def create_app(
                     "has_active_plan": r.has_active_plan,
                     "motion_events_enabled": r.motion_events_enabled,
                     "recording_access_enabled": r.recording_access_enabled,
+                    "zones": json.loads(r.zones_json),
                     "warnings": json.loads(r.warnings_json),
+                }
+                for r in rows
+            ],
+        }
+
+    @app.put(
+        "/v1/homes/{home_id}/cameras/{camera_id}/zones",
+        dependencies=[Depends(require_admin_auth)],
+    )
+    async def update_camera_zones(
+        home_id: str,
+        camera_id: str,
+        body: CameraZonesUpdateRequest,
+    ) -> dict[str, Any]:
+        """Save perspective-safe camera zones drawn in the setup PWA."""
+        await _ensure_schema()
+        now_ms = active_clock.now_ms()
+        serialized = json.dumps([z.model_dump(mode="json") for z in body.zones])
+        async with active_db.session() as session, session.begin():
+            home = await session.get(HomeRow, home_id)
+            if home is None:
+                session.add(
+                    HomeRow(
+                        home_id=home_id,
+                        display_name=home_id,
+                        created_at_ms=now_ms,
+                        updated_at_ms=now_ms,
+                    )
+                )
+            cam = await session.get(CameraRow, camera_id)
+            if cam is None:
+                cam = CameraRow(
+                    camera_id=camera_id,
+                    home_id=home_id,
+                    room_name=camera_id,
+                    zones_json=serialized,
+                    created_at_ms=now_ms,
+                    updated_at_ms=now_ms,
+                )
+                session.add(cam)
+            else:
+                if cam.home_id != home_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND, detail="Camera not found in home"
+                    )
+                cam.zones_json = serialized
+                cam.updated_at_ms = now_ms
+        return {"home_id": home_id, "camera_id": camera_id, "zone_count": len(body.zones)}
+
+    @app.get("/v1/homes/{home_id}/state", dependencies=[Depends(require_admin_auth)])
+    async def get_home_state(home_id: str) -> dict[str, Any]:
+        await _ensure_schema()
+        async with active_db.session() as session:
+            st = await session.get(HomeStateRow, home_id)
+        if st is None:
+            return {
+                "home_id": home_id,
+                "occupancy_state": "HOME_OCCUPIED",
+                "last_known_room": None,
+                "last_human_activity_ms": None,
+                "manual_away_until_ms": None,
+            }
+        return {
+            "home_id": st.home_id,
+            "occupancy_state": st.occupancy_state,
+            "state_since_ms": st.state_since_ms,
+            "last_known_room": st.last_known_room,
+            "last_human_activity_ms": st.last_human_activity_ms,
+            "manual_away_until_ms": st.manual_away_until_ms,
+        }
+
+    @app.post("/v1/homes/{home_id}/away", dependencies=[Depends(require_admin_auth)])
+    async def set_home_manual_away(home_id: str, body: ManualAwayRequest) -> dict[str, Any]:
+        await _ensure_schema()
+        st = await rule_engine.set_manual_away(home_id=home_id, until_ms=body.until_ms)
+        return {
+            "home_id": home_id,
+            "occupancy_state": st.occupancy_state,
+            "manual_away_until_ms": st.manual_away_until_ms,
+        }
+
+    @app.post(
+        "/v1/homes/{home_id}/schedules",
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_admin_auth)],
+    )
+    async def upsert_caregiver_schedule(
+        home_id: str, body: CaregiverScheduleCreateRequest
+    ) -> dict[str, Any]:
+        await _ensure_schema()
+        now_ms = active_clock.now_ms()
+        sid = body.schedule_id or str(uuid4())
+        async with active_db.session() as session, session.begin():
+            if await session.get(HomeRow, home_id) is None:
+                session.add(
+                    HomeRow(
+                        home_id=home_id,
+                        display_name=home_id,
+                        created_at_ms=now_ms,
+                        updated_at_ms=now_ms,
+                    )
+                )
+            row = await session.get(CaregiverScheduleRow, sid)
+            if row is None:
+                session.add(
+                    CaregiverScheduleRow(
+                        schedule_id=sid,
+                        home_id=home_id,
+                        label=body.label,
+                        days_of_week_json=json.dumps(body.days_of_week),
+                        start_local_hhmm=body.start_local_hhmm,
+                        end_local_hhmm=body.end_local_hhmm,
+                        late_grace_minutes=body.late_grace_minutes,
+                        min_duration_minutes=body.min_duration_minutes,
+                        alert_on_late_or_missed=body.alert_on_late_or_missed,
+                        enabled=body.enabled,
+                        created_at_ms=now_ms,
+                        updated_at_ms=now_ms,
+                    )
+                )
+            else:
+                row.label = body.label
+                row.days_of_week_json = json.dumps(body.days_of_week)
+                row.start_local_hhmm = body.start_local_hhmm
+                row.end_local_hhmm = body.end_local_hhmm
+                row.late_grace_minutes = body.late_grace_minutes
+                row.min_duration_minutes = body.min_duration_minutes
+                row.alert_on_late_or_missed = body.alert_on_late_or_missed
+                row.enabled = body.enabled
+                row.updated_at_ms = now_ms
+        return {"schedule_id": sid, "home_id": home_id, "label": body.label}
+
+    @app.get("/v1/homes/{home_id}/schedules", dependencies=[Depends(require_admin_auth)])
+    async def list_caregiver_schedules(home_id: str) -> dict[str, Any]:
+        await _ensure_schema()
+        async with active_db.session() as session:
+            rows = list(
+                (
+                    await session.execute(
+                        select(CaregiverScheduleRow).where(CaregiverScheduleRow.home_id == home_id)
+                    )
+                ).scalars()
+            )
+        return {
+            "home_id": home_id,
+            "schedules": [
+                {
+                    "schedule_id": r.schedule_id,
+                    "label": r.label,
+                    "days_of_week": json.loads(r.days_of_week_json),
+                    "start_local_hhmm": r.start_local_hhmm,
+                    "end_local_hhmm": r.end_local_hhmm,
+                    "late_grace_minutes": r.late_grace_minutes,
+                    "min_duration_minutes": r.min_duration_minutes,
+                    "enabled": r.enabled,
+                }
+                for r in rows
+            ],
+        }
+
+    @app.get("/v1/homes/{home_id}/visits", dependencies=[Depends(require_admin_auth)])
+    async def list_caregiver_visits(home_id: str) -> dict[str, Any]:
+        await _ensure_schema()
+        async with active_db.session() as session:
+            rows = list(
+                (
+                    await session.execute(
+                        select(CaregiverVisitRow)
+                        .where(CaregiverVisitRow.home_id == home_id)
+                        .order_by(CaregiverVisitRow.arrived_at_ms.desc())
+                        .limit(50)
+                    )
+                ).scalars()
+            )
+        return {
+            "home_id": home_id,
+            "visits": [
+                {
+                    "visit_id": r.visit_id,
+                    "schedule_id": r.schedule_id,
+                    "arrived_at_ms": r.arrived_at_ms,
+                    "departed_at_ms": r.departed_at_ms,
+                    "duration_minutes": (
+                        round((r.departed_at_ms - r.arrived_at_ms) / 60_000.0, 1)
+                        if r.departed_at_ms is not None
+                        else None
+                    ),
+                    "peak_concurrent_persons": r.peak_concurrent_persons,
+                    "status": r.status,
+                    "notes": r.notes,
+                }
+                for r in rows
+            ],
+        }
+
+    @app.get("/v1/homes/{home_id}/alerts", dependencies=[Depends(require_admin_auth)])
+    async def list_home_activity_alerts(home_id: str) -> dict[str, Any]:
+        await _ensure_schema()
+        async with active_db.session() as session:
+            rows = list(
+                (
+                    await session.execute(
+                        select(ActivityAlertRow)
+                        .where(ActivityAlertRow.home_id == home_id)
+                        .order_by(ActivityAlertRow.sent_at_ms.desc())
+                        .limit(50)
+                    )
+                ).scalars()
+            )
+        return {
+            "home_id": home_id,
+            "alerts": [
+                {
+                    "alert_id": r.alert_id,
+                    "rule_type": r.rule_type,
+                    "severity": r.severity,
+                    "message": r.message,
+                    "sent_at_ms": r.sent_at_ms,
+                }
+                for r in rows
+            ],
+        }
+
+    @app.get("/v1/homes/{home_id}/digests", dependencies=[Depends(require_admin_auth)])
+    async def list_home_digests(home_id: str) -> dict[str, Any]:
+        await _ensure_schema()
+        async with active_db.session() as session:
+            rows = list(
+                (
+                    await session.execute(
+                        select(DailyDigestRow)
+                        .where(DailyDigestRow.home_id == home_id)
+                        .order_by(DailyDigestRow.local_date.desc())
+                        .limit(30)
+                    )
+                ).scalars()
+            )
+        return {
+            "home_id": home_id,
+            "digests": [
+                {
+                    "digest_id": r.digest_id,
+                    "local_date": r.local_date,
+                    "summary_text": r.summary_text,
+                    "metrics": json.loads(r.metrics_json),
+                    "delivered_channels": json.loads(r.delivered_channels_json),
+                    "sent_at_ms": r.sent_at_ms,
                 }
                 for r in rows
             ],
@@ -787,6 +1085,7 @@ def create_app(
                     created_at_ms=now_ms,
                 )
             )
+        await rule_engine.sync_telemetry(event)
         incident = await incident_service.handle_telemetry_event(event)
         logger.info(
             "telemetry_event_ingested",
@@ -801,6 +1100,17 @@ def create_app(
             "event_id": event.event_id,
             "incident_id": incident.incident_id if incident is not None else None,
         }
+
+    @app.post(
+        "/v1/internal/scheduler/tick",
+        dependencies=[Depends(require_internal_auth)],
+    )
+    async def scheduler_tick() -> dict[str, int]:
+        """Run missing-activity rules, caregiver schedule checks, and 8 PM local daily digests."""
+        await _ensure_schema()
+        alerts = await rule_engine.evaluate_all_homes()
+        digests = await digest_service.deliver_due_digests()
+        return {"alerts_fired": len(alerts), "digests_delivered": len(digests)}
 
     @app.post(
         "/v1/internal/escalations/tick",

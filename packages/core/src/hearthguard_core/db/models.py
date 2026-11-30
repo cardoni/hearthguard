@@ -294,6 +294,114 @@ class DeadManHeartbeatRow(Base):
     details_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
 
 
+class HomeStateRow(Base):
+    """Persisted home-level occupancy & routine timestamps driving Phase 3 scheduler rules."""
+
+    __tablename__ = "home_states"
+
+    home_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("homes.home_id", ondelete="CASCADE"), primary_key=True
+    )
+    occupancy_state: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="HOME_OCCUPIED"
+    )
+    state_since_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    manual_away_until_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    last_known_camera_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    last_known_room: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    last_human_activity_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    bathroom_entered_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    bathroom_camera_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    bed_exited_night_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    in_bed_currently: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    last_webhook_received_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    updated_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class CaregiverScheduleRow(Base):
+    """Expected caregiver visit schedule (e.g., Mon/Wed/Fri 09:00-11:00 local)."""
+
+    __tablename__ = "caregiver_schedules"
+
+    schedule_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    home_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("homes.home_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    label: Mapped[str] = mapped_column(String(128), nullable=False)
+    # ISO weekdays 0=Mon .. 6=Sun stored as JSON list
+    days_of_week_json: Mapped[str] = mapped_column(Text, nullable=False, default="[0, 2, 4]")
+    start_local_hhmm: Mapped[str] = mapped_column(String(8), nullable=False)
+    end_local_hhmm: Mapped[str] = mapped_column(String(8), nullable=False)
+    late_grace_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=20)
+    min_duration_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=60)
+    alert_on_late_or_missed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class CaregiverVisitRow(Base):
+    """Strictly non-biometric caregiver visit log (arrival, departure, duration — zero face ID)."""
+
+    __tablename__ = "caregiver_visits"
+    __table_args__ = (Index("ix_visits_home_arrived", "home_id", "arrived_at_ms"),)
+
+    visit_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    home_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("homes.home_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    schedule_id: Mapped[str | None] = mapped_column(
+        String(64),
+        ForeignKey("caregiver_schedules.schedule_id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    arrived_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    departed_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    peak_concurrent_persons: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="ACTIVE")
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class ActivityAlertRow(Base):
+    """Idempotent ledger of missing-activity, device-offline, and caregiver-schedule alerts."""
+
+    __tablename__ = "activity_alerts"
+    __table_args__ = (
+        Index("ix_activity_alerts_home_sent", "home_id", "sent_at_ms"),
+        Index("ux_activity_alerts_dedupe_key", "dedupe_key", unique=True),
+    )
+
+    alert_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    home_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("homes.home_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    rule_type: Mapped[str] = mapped_column(String(48), nullable=False, index=True)
+    dedupe_key: Mapped[str] = mapped_column(String(192), nullable=False)
+    severity: Mapped[str] = mapped_column(String(24), nullable=False, default="WARNING")
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    details_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    sent_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class DailyDigestRow(Base):
+    """Plain-language 8:00 PM local daily summary stored per home and local date."""
+
+    __tablename__ = "daily_digests"
+    __table_args__ = (Index("ux_daily_digest_home_date", "home_id", "local_date", unique=True),)
+
+    digest_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    home_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("homes.home_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    local_date: Mapped[str] = mapped_column(String(16), nullable=False)
+    summary_text: Mapped[str] = mapped_column(Text, nullable=False)
+    metrics_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    delivered_channels_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    sent_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
 def row_to_dict(row: Base) -> dict[str, Any]:
     """Utility serializer for structured logging and diagnostics (never log raw tokens)."""
     return {c.name: getattr(row, c.name) for c in row.__table__.columns}
