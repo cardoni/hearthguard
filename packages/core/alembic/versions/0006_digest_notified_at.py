@@ -17,9 +17,7 @@ def upgrade() -> None:
     # send ran, including when every channel failed or no contacts existed
     # (delivered_channels_json = '[]'). Mark every existing row as notified so
     # a later refresh does not dispatch that summary again.
-    op.execute(
-        "UPDATE daily_digests SET notified_at_ms = sent_at_ms WHERE notified_at_ms IS NULL"
-    )
+    op.execute("UPDATE daily_digests SET notified_at_ms = sent_at_ms WHERE notified_at_ms IS NULL")
 
 
 def downgrade() -> None:
