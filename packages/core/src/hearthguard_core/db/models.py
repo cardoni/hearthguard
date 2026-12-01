@@ -386,7 +386,12 @@ class ActivityAlertRow(Base):
 
 
 class DailyDigestRow(Base):
-    """Plain-language 8:00 PM local daily summary stored per home and local date."""
+    """Plain-language daily summary stored per home and local date.
+
+    ``sent_at_ms`` is the last time the summary text was refreshed. Today's row is
+    rewritten as activity arrives. ``notified_at_ms`` stays empty until the single
+    nightly notification for that local date goes out. Past dates are left as history.
+    """
 
     __tablename__ = "daily_digests"
     __table_args__ = (Index("ux_daily_digest_home_date", "home_id", "local_date", unique=True),)
@@ -400,6 +405,7 @@ class DailyDigestRow(Base):
     metrics_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     delivered_channels_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     sent_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    notified_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
 
 class HomeAccessTokenRow(Base):
