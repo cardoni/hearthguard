@@ -15,7 +15,10 @@ def upgrade() -> None:
     op.add_column("daily_digests", sa.Column("notified_at_ms", sa.BigInteger(), nullable=True))
     # Rows written before this column existed were inserted only when the nightly
     # notification was sent, so backfill them as already notified.
-    op.execute("UPDATE daily_digests SET notified_at_ms = sent_at_ms WHERE notified_at_ms IS NULL")
+    op.execute(
+        "UPDATE daily_digests SET notified_at_ms = sent_at_ms "
+        "WHERE notified_at_ms IS NULL AND delivered_channels_json <> '[]'"
+    )
 
 
 def downgrade() -> None:
