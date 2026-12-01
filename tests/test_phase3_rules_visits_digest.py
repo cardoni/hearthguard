@@ -334,6 +334,10 @@ async def test_phase3_caregiver_visit_schedules_nightly_digest_and_zone_persiste
         clock.set_ms(_local_ms(2026, 11, 30, 19, 50))
         r_early = await api.post("/v1/internal/scheduler/tick", headers=internal_h)
         assert r_early.json()["digests_delivered"] == 0
+        early_digests = (await api.get("/v1/homes/h2/digests", headers=admin_h)).json()["digests"]
+        assert len(early_digests) == 1
+        assert early_digests[0]["notified_at_ms"] is None
+        assert "1 near-miss(es)" in early_digests[0]["summary_text"]
 
         clock.set_ms(_local_ms(2026, 11, 30, 20, 5))
         r_due = await api.post("/v1/internal/scheduler/tick", headers=internal_h)
@@ -351,5 +355,116 @@ async def test_phase3_caregiver_visit_schedules_nightly_digest_and_zone_persiste
         assert "1 near-miss(es)" in text
         assert "30m, short" in text
         assert "1/1 online" in text
+        assert digests[0]["notified_at_ms"] is not None
+
+    await db.dispose()
+
+
+def _digest_notifications(notifier: FakeNotificationDispatcher) -> list[str]:
+    return [note.body for note in notifier.sent if "HearthGuard Daily Digest" in note.body]
+
+
+async def test_on_demand_summary_updates_through_the_day_and_keeps_history() -> None:
+    clock = SimulatedClock(start_ms=_local_ms(2026, 11, 30, 9, 0))
+    db = DatabaseManager("sqlite+aiosqlite:///:memory:")
+    await db.create_schema()
+    notifier = FakeNotificationDispatcher()
+    internal_h = {"Authorization": "Bearer int_k"}
+    admin_h = {"Authorization": "Bearer adm_k"}
+    app = create_app(
+        internal_api_key="int_k",
+        admin_api_key="adm_k",
+        db=db,
+        notifier=notifier,
+        clock=clock,
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as api:
+        await _seed_home_and_contact(api, db, home_id="h2", admin_h=admin_h, now_ms=clock.now_ms())
+        morning = TelemetryEvent(
+            home_id="h2",
+            camera_id="cam_living_h2",
+            room_name="Kitchen",
+            timestamp_ms=clock.now_ms(),
+            event_type=TelemetryEventType.PERSON_STATE,
+            camera_state=CameraState.ACTIVE,
+            active_person_count=1,
+        )
+        assert (
+            await api.post(
+                "/v1/telemetry", headers=internal_h, json=morning.model_dump(mode="json")
+            )
+        ).status_code == 202
+
+        clock.set_ms(_local_ms(2026, 11, 30, 9, 5))
+        first = await api.post("/v1/homes/h2/digests/generate", headers=admin_h)
+        assert first.status_code == 200
+        first_body = first.json()
+        assert first_body["newly_generated"] is True
+        assert first_body["local_date"] == "2026-11-30"
+        assert first_body["notified_at_ms"] is None
+        assert "0 near-miss(es)" in first_body["summary_text"]
+        assert "Kitchen" in first_body["summary_text"]
+        assert _digest_notifications(notifier) == []
+
+        clock.set_ms(_local_ms(2026, 11, 30, 15, 0))
+        near_miss = TelemetryEvent(
+            home_id="h2",
+            camera_id="cam_living_h2",
+            room_name="Living Room",
+            timestamp_ms=clock.now_ms(),
+            event_type=TelemetryEventType.NEAR_MISS,
+            camera_state=CameraState.ACTIVE,
+            active_person_count=1,
+        )
+        assert (
+            await api.post(
+                "/v1/telemetry", headers=internal_h, json=near_miss.model_dump(mode="json")
+            )
+        ).status_code == 202
+
+        clock.set_ms(_local_ms(2026, 11, 30, 15, 5))
+        second = await api.post("/v1/homes/h2/digests/generate", headers=admin_h)
+        assert second.status_code == 200
+        second_body = second.json()
+        assert second_body["newly_generated"] is False
+        assert second_body["digest_id"] == first_body["digest_id"]
+        assert "1 near-miss(es)" in second_body["summary_text"]
+        assert _digest_notifications(notifier) == []
+
+        clock.set_ms(_local_ms(2026, 11, 30, 18, 0))
+        midday = await api.post("/v1/internal/scheduler/tick", headers=internal_h)
+        assert midday.status_code == 200
+        assert midday.json()["digests_delivered"] == 0
+        stored = (await api.get("/v1/homes/h2/digests", headers=admin_h)).json()["digests"]
+        assert len(stored) == 1
+        assert stored[0]["notified_at_ms"] is None
+        assert "1 near-miss(es)" in stored[0]["summary_text"]
+
+        clock.set_ms(_local_ms(2026, 11, 30, 20, 5))
+        due = await api.post("/v1/internal/scheduler/tick", headers=internal_h)
+        assert due.json()["digests_delivered"] == 1
+        assert len(_digest_notifications(notifier)) == 2
+
+        clock.set_ms(_local_ms(2026, 11, 30, 20, 40))
+        again = await api.post("/v1/internal/scheduler/tick", headers=internal_h)
+        assert again.json()["digests_delivered"] == 0
+        assert len(_digest_notifications(notifier)) == 2
+        november_text = (await api.get("/v1/homes/h2/digests", headers=admin_h)).json()["digests"][
+            0
+        ]["summary_text"]
+        assert "1 near-miss(es)" in november_text
+
+        clock.set_ms(_local_ms(2026, 12, 1, 9, 0))
+        next_day = await api.post("/v1/homes/h2/digests/generate", headers=admin_h)
+        assert next_day.status_code == 200
+        assert next_day.json()["local_date"] == "2026-12-01"
+        assert next_day.json()["newly_generated"] is True
+        assert "0 near-miss(es)" in next_day.json()["summary_text"]
+        history = (await api.get("/v1/homes/h2/digests", headers=admin_h)).json()["digests"]
+        assert [row["local_date"] for row in history] == ["2026-12-01", "2026-11-30"]
+        assert history[1]["summary_text"] == november_text
 
     await db.dispose()

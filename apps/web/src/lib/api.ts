@@ -140,6 +140,8 @@ export interface DailyDigestSummary {
   summary_text: string;
   delivered_channels?: string[];
   sent_at_ms: number;
+  notified_at_ms?: number | null;
+  newly_generated?: boolean;
 }
 
 export interface HomeEntitlementSummary {
@@ -616,6 +618,21 @@ export async function syncHomeRingDevices(
     throw new Error(await parseError(res, "Ring camera sync failed"));
   }
   return (await res.json()) as { accounts_synced: number; camera_count: number };
+}
+
+export async function fetchHomeDigests(
+  homeId: string,
+  accessToken: string
+): Promise<DailyDigestSummary[]> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/digests`, {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to load daily summaries"));
+  }
+  const data = (await res.json()) as { digests: DailyDigestSummary[] };
+  return data.digests;
 }
 
 export async function generateHomeDigestNow(

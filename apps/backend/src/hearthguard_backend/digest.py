@@ -1,9 +1,10 @@
-"""Plain-language 8:00 PM local nightly digest generator and dispatcher (§5.5 & §5.8)."""
+"""Plain-language daily summary generator and 8:00 PM local notifier (§5.5 & §5.8)."""
 
 from __future__ import annotations
 
 import json
 from collections import Counter
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -34,8 +35,21 @@ def _fmt_local_time(ts_ms: int, tz: ZoneInfo) -> str:
     return datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC).astimezone(tz).strftime("%-I:%M %p")
 
 
+@dataclass(frozen=True)
+class DigestRefresh:
+    """Today's summary after a refresh.
+
+    ``created`` is true when this call stored the first row for the local date.
+    ``newly_notified`` is true only for the single nightly send for that date.
+    """
+
+    row: DailyDigestRow
+    created: bool
+    newly_notified: bool
+
+
 class DailyDigestService:
-    """Builds and delivers one single-screen plain-language daily summary per home at 8:00 PM local."""
+    """Keeps one plain-language summary per home per local date, and notifies once at 8:00 PM."""
 
     def __init__(
         self,
@@ -53,8 +67,16 @@ class DailyDigestService:
         home_id: str,
         *,
         force: bool = False,
-    ) -> DailyDigestRow | None:
-        """Build & deliver today's digest if local time >= `daily_digest_local` (idempotent per date)."""
+    ) -> DigestRefresh | None:
+        """Rewrite today's summary from activity so far and notify at most once.
+
+        Today's row is upserted on every call, including before 8:00 PM, so the
+        dashboard can show a summary that moves with the day. A prior local date
+        is never rewritten. Contacts are notified only when local time is at or
+        after ``daily_digest_local`` and ``notified_at_ms`` is still empty.
+        ``force`` marks an on-demand refresh; it does not send a second notification
+        or send before the nightly time. Returns None when the home does not exist.
+        """
         now_ms = self._clock.now_ms()
 
         async with self._db.session() as session:
@@ -70,19 +92,7 @@ class DailyDigestService:
             digest_due_ms = int(
                 local_dt.replace(hour=dh, minute=dm, second=0, microsecond=0).timestamp() * 1000
             )
-            if not force and now_ms < digest_due_ms:
-                return None
-
-            existing = (
-                await session.execute(
-                    select(DailyDigestRow).where(
-                        DailyDigestRow.home_id == home_id,
-                        DailyDigestRow.local_date == local_date,
-                    )
-                )
-            ).scalar_one_or_none()
-            if existing is not None:
-                return None
+            past_due = now_ms >= digest_due_ms
 
             day_start_ms = int(
                 local_dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000
@@ -228,51 +238,85 @@ class DailyDigestService:
             "cameras_total": len(cameras),
         }
 
-        delivered_channels: list[str] = []
-        for c in contacts:
-            target = ContactTarget(
-                contact_id=c.contact_id,
-                display_name=c.display_name,
-                phone_e164=c.phone_e164,
-                email=c.email,
-                push_subscription_json=c.push_subscription_json,
-                channels=tuple(json.loads(c.channels_json)),
-            )
-            if "sms" in target.channels and target.phone_e164:
-                res = await self._dispatcher.send_sms(target, body=summary_text)
-                if res.ok:
-                    delivered_channels.append("sms")
-            if "push" in target.channels:
-                res = await self._dispatcher.send_push(
-                    target,
-                    title=f"Daily Digest ({local_date})",
-                    body=summary_text,
-                    ack_url="",
+        async with (
+            self._db.session() as session,
+            session.begin(),
+            self._db.advisory_xact_lock(session, f"daily_digest:{home_id}:{local_date}"),
+        ):
+            current = (
+                await session.execute(
+                    select(DailyDigestRow).where(
+                        DailyDigestRow.home_id == home_id,
+                        DailyDigestRow.local_date == local_date,
+                    )
                 )
-                if res.ok:
-                    delivered_channels.append("push")
+            ).scalar_one_or_none()
+            created = current is None
+            notify = past_due and (current is None or current.notified_at_ms is None)
+            delivered_channels: list[str] = []
+            if notify:
+                for c in contacts:
+                    target = ContactTarget(
+                        contact_id=c.contact_id,
+                        display_name=c.display_name,
+                        phone_e164=c.phone_e164,
+                        email=c.email,
+                        push_subscription_json=c.push_subscription_json,
+                        channels=tuple(json.loads(c.channels_json)),
+                    )
+                    if "sms" in target.channels and target.phone_e164:
+                        res = await self._dispatcher.send_sms(target, body=summary_text)
+                        if res.ok:
+                            delivered_channels.append("sms")
+                    if "push" in target.channels:
+                        res = await self._dispatcher.send_push(
+                            target,
+                            title=f"Daily Digest ({local_date})",
+                            body=summary_text,
+                            ack_url="",
+                        )
+                        if res.ok:
+                            delivered_channels.append("push")
 
-        row = DailyDigestRow(
-            digest_id=str(uuid4()),
+            channel_json = json.dumps(sorted(set(delivered_channels)))
+            if current is None:
+                current = DailyDigestRow(
+                    digest_id=str(uuid4()),
+                    home_id=home_id,
+                    local_date=local_date,
+                    summary_text=summary_text,
+                    metrics_json=json.dumps(metrics),
+                    delivered_channels_json=channel_json if notify else "[]",
+                    sent_at_ms=now_ms,
+                    notified_at_ms=now_ms if notify else None,
+                )
+                session.add(current)
+            else:
+                current.summary_text = summary_text
+                current.metrics_json = json.dumps(metrics)
+                current.sent_at_ms = now_ms
+                if notify:
+                    current.delivered_channels_json = channel_json
+                    current.notified_at_ms = now_ms
+            row = current
+
+        logger.info(
+            "daily_digest_refreshed",
             home_id=home_id,
             local_date=local_date,
-            summary_text=summary_text,
-            metrics_json=json.dumps(metrics),
-            delivered_channels_json=json.dumps(sorted(set(delivered_channels))),
-            sent_at_ms=now_ms,
+            created=created,
+            newly_notified=notify,
+            forced=force,
         )
-        async with self._db.session() as session, session.begin():
-            session.add(row)
-
-        logger.info("daily_digest_delivered", home_id=home_id, local_date=local_date)
-        return row
+        return DigestRefresh(row=row, created=created, newly_notified=notify)
 
     async def deliver_due_digests(self) -> list[DailyDigestRow]:
+        """Refresh every home's summary for today. Return only rows whose nightly notice just went out."""
         async with self._db.session() as session:
             home_ids = list((await session.execute(select(HomeRow.home_id))).scalars())
         delivered: list[DailyDigestRow] = []
         for hid in home_ids:
-            row = await self.generate_for_home(hid, force=False)
-            if row is not None:
-                delivered.append(row)
+            refreshed = await self.generate_for_home(hid, force=False)
+            if refreshed is not None and refreshed.newly_notified:
+                delivered.append(refreshed.row)
         return delivered

@@ -1843,7 +1843,7 @@ def create_app(
                         select(DailyDigestRow)
                         .where(DailyDigestRow.home_id == home_id)
                         .order_by(DailyDigestRow.local_date.desc())
-                        .limit(30)
+                        .limit(90)
                     )
                 ).scalars()
             )
@@ -1857,6 +1857,7 @@ def create_app(
                     "metrics": json.loads(r.metrics_json),
                     "delivered_channels": json.loads(r.delivered_channels_json),
                     "sent_at_ms": r.sent_at_ms,
+                    "notified_at_ms": r.notified_at_ms,
                 }
                 for r in rows
             ],
@@ -3433,7 +3434,7 @@ def create_app(
         dependencies=[Depends(require_home_write)],
     )
     async def generate_home_digest_now(home_id: str) -> dict[str, Any]:
-        """Generate today's plain-language summary digest on demand."""
+        """Rewrite today's plain-language summary from activity so far."""
         await _ensure_schema()
         now_ms = active_clock.now_ms()
         async with active_db.session() as session, session.begin():
@@ -3446,34 +3447,19 @@ def create_app(
                         updated_at_ms=now_ms,
                     )
                 )
-        created = await digest_service.generate_for_home(home_id, force=True)
-        if created is not None:
-            return {
-                "digest_id": created.digest_id,
-                "local_date": created.local_date,
-                "summary_text": created.summary_text,
-                "sent_at_ms": created.sent_at_ms,
-                "newly_generated": True,
-            }
-        async with active_db.session() as session:
-            latest = (
-                await session.execute(
-                    select(DailyDigestRow)
-                    .where(DailyDigestRow.home_id == home_id)
-                    .order_by(DailyDigestRow.local_date.desc())
-                    .limit(1)
-                )
-            ).scalar_one_or_none()
-        if latest is None:
+        refreshed = await digest_service.generate_for_home(home_id, force=True)
+        if refreshed is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Unable to generate digest"
             )
+        row = refreshed.row
         return {
-            "digest_id": latest.digest_id,
-            "local_date": latest.local_date,
-            "summary_text": latest.summary_text,
-            "sent_at_ms": latest.sent_at_ms,
-            "newly_generated": False,
+            "digest_id": row.digest_id,
+            "local_date": row.local_date,
+            "summary_text": row.summary_text,
+            "sent_at_ms": row.sent_at_ms,
+            "notified_at_ms": row.notified_at_ms,
+            "newly_generated": refreshed.created,
         }
 
     # --- Live Staging Debug Pose Overlay UI (explicit opt-in via HEARTHGUARD_ENABLE_DEBUG_UI) ---

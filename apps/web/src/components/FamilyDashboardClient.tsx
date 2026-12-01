@@ -15,6 +15,7 @@ import {
   type HomeStateSummary,
   type IncidentListItem,
   fetchHomeDashboard,
+  fetchHomeDigests,
   generateHomeDigestNow,
   probeHomeCameraNow,
   runHomeSimulation,
@@ -35,6 +36,35 @@ function stateBadgeClass(state: string): string {
     return "status-badge status-warn";
   }
   return "status-badge";
+}
+
+function localDateKey(timeZone: string): string {
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date());
+  } catch {
+    return new Intl.DateTimeFormat("en-CA", {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date());
+  }
+}
+
+function formatDigestDate(localDate: string): string {
+  const [year, month, day] = localDate.split("-").map((part) => Number(part));
+  if (!year || !month || !day) return localDate;
+  return new Intl.DateTimeFormat(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    timeZone: "UTC",
+  }).format(new Date(Date.UTC(year, month - 1, day)));
 }
 
 function formatRelativeOrTime(tsMs: number | null): string {
@@ -63,6 +93,7 @@ export function FamilyDashboardClient() {
   const [alerts, setAlerts] = useState<ActivityAlertSummary[]>([]);
   const [incidents, setIncidents] = useState<IncidentListItem[]>([]);
   const [digests, setDigests] = useState<DailyDigestSummary[]>([]);
+  const [historyDate, setHistoryDate] = useState<string | null>(null);
   const [entitlement, setEntitlement] = useState<HomeEntitlementSummary | null>(null);
   const [costTelemetry, setCostTelemetry] = useState<HomeCostTelemetry | null>(null);
   const [ingestion, setIngestion] = useState<HomeLiveIngestionView | null>(null);
@@ -98,6 +129,28 @@ export function FamilyDashboardClient() {
   useEffect(() => {
     void loadDashboard();
   }, [loadDashboard]);
+
+  useEffect(() => {
+    setHistoryDate(null);
+  }, [activeHomeId]);
+
+  const refreshDigests = useCallback(async () => {
+    if (!activeHomeId || !accessToken) return;
+    try {
+      const next = await fetchHomeDigests(activeHomeId, accessToken);
+      setDigests(next);
+    } catch {
+      // Keep the summary already on screen when a background refresh fails.
+    }
+  }, [activeHomeId, accessToken]);
+
+  useEffect(() => {
+    if (!activeHomeId || !accessToken) return;
+    const timer = window.setInterval(() => {
+      void refreshDigests();
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [refreshDigests, activeHomeId, accessToken]);
 
   useEffect(() => {
     if (activeHome) {
@@ -222,12 +275,23 @@ export function FamilyDashboardClient() {
   }
 
   async function handleGenerateDigest() {
-    if (!activeHomeId || !accessToken) return;
+    if (!activeHomeId || !accessToken) {
+      setError("Sign in and select a home before generating a summary.");
+      return;
+    }
     setBusyAction("digest");
     setError(null);
     try {
-      await generateHomeDigestNow(activeHomeId, accessToken);
-      setNotice("Generated today's plain-language activity summary.");
+      const created = await generateHomeDigestNow(activeHomeId, accessToken);
+      setDigests((prev) => {
+        const without = prev.filter((d) => d.local_date !== created.local_date);
+        return [created, ...without].sort((a, b) => b.local_date.localeCompare(a.local_date));
+      });
+      setNotice(
+        created.newly_generated
+          ? "Generated today's activity summary."
+          : "Updated today's activity summary with the latest activity."
+      );
       await loadDashboard();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Unable to generate digest.");
@@ -237,7 +301,11 @@ export function FamilyDashboardClient() {
   }
 
   const openIncidents = incidents.filter((i) => i.status === "OPEN");
-  const latestDigest = digests[0];
+  const todayLocal = localDateKey(activeHome?.timezone ?? "America/Los_Angeles");
+  const todayDigest = digests.find((d) => d.local_date === todayLocal) ?? null;
+  const historyDigests = digests.filter((d) => d.local_date !== todayLocal);
+  const selectedHistory =
+    historyDigests.find((d) => d.local_date === historyDate) ?? null;
   const liveFramesByCam = new Map(
     (ingestion?.live_frames ?? []).map((f) => [f.camera_id, f])
   );
@@ -584,16 +652,29 @@ export function FamilyDashboardClient() {
                   onClick={handleGenerateDigest}
                   disabled={busyAction === "digest"}
                 >
-                  {busyAction === "digest" ? "Generating..." : "Generate Today's Summary"}
+                  {busyAction === "digest"
+                    ? "Updating..."
+                    : todayDigest
+                      ? "Update Today's Summary"
+                      : "Generate Today's Summary"}
                 </button>
               )}
             </div>
-            {latestDigest ? (
+            <p className="muted" style={{ marginTop: 0 }}>
+              Today&apos;s summary refreshes through the day. A notification goes out once at 8:00 PM
+              local time. Earlier days stay in the history below.
+            </p>
+            {todayDigest ? (
               <div className="banner" style={{ marginBottom: alerts.length ? "0.75rem" : 0 }}>
                 <div className="small-dim" style={{ marginBottom: "0.25rem" }}>
-                  Digest for <strong>{latestDigest.local_date}</strong>
+                  Today · <strong>{formatDigestDate(todayDigest.local_date)}</strong>
+                  {" · "}Updated {formatRelativeOrTime(todayDigest.sent_at_ms)}
+                  {todayDigest.notified_at_ms
+                    ? ` · Notification sent ${formatRelativeOrTime(todayDigest.notified_at_ms)}`
+                    : " · Notification scheduled for 8:00 PM"}
                 </div>
                 <pre
+                  id="dash-today-digest"
                   style={{
                     whiteSpace: "pre-wrap",
                     fontFamily: "inherit",
@@ -601,15 +682,61 @@ export function FamilyDashboardClient() {
                     color: "#f8fafc",
                   }}
                 >
-                  {latestDigest.summary_text}
+                  {todayDigest.summary_text}
                 </pre>
               </div>
             ) : (
               <p className="muted">
-                Nightly digests send automatically at 8:00 PM local time (or click Generate
-                Today&apos;s Summary above).
+                Today&apos;s summary has not been saved yet. Generate it to capture activity so far.
               </p>
             )}
+
+            <div style={{ marginTop: "0.9rem" }}>
+              <label htmlFor="digest-history" className="small-dim">
+                Earlier days
+              </label>
+              {historyDigests.length === 0 ? (
+                <p className="muted" style={{ margin: "0.35rem 0 0" }}>
+                  Saved days appear here after midnight local time. Each day stays available to
+                  read.
+                </p>
+              ) : (
+                <>
+                  <select
+                    id="digest-history"
+                    className="field-input"
+                    value={selectedHistory?.local_date ?? ""}
+                    onChange={(event) => setHistoryDate(event.target.value || null)}
+                  >
+                    <option value="">Choose a saved day</option>
+                    {historyDigests.map((digest) => (
+                      <option key={digest.digest_id} value={digest.local_date}>
+                        {formatDigestDate(digest.local_date)}
+                      </option>
+                    ))}
+                  </select>
+                  {selectedHistory ? (
+                    <div className="banner" style={{ marginTop: "0.75rem", marginBottom: 0 }}>
+                      <div className="small-dim" style={{ marginBottom: "0.25rem" }}>
+                        {formatDigestDate(selectedHistory.local_date)}
+                        {" · "}Updated {formatRelativeOrTime(selectedHistory.sent_at_ms)}
+                      </div>
+                      <pre
+                        id="dash-history-digest"
+                        style={{
+                          whiteSpace: "pre-wrap",
+                          fontFamily: "inherit",
+                          margin: 0,
+                          color: "#f8fafc",
+                        }}
+                      >
+                        {selectedHistory.summary_text}
+                      </pre>
+                    </div>
+                  ) : null}
+                </>
+              )}
+            </div>
 
             {alerts.length > 0 && (
               <ul className="clean-list">
