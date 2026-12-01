@@ -208,6 +208,8 @@ class ZoneClassifier:
     _DOORWAY_TYPES: frozenset[ZoneType] = frozenset(
         {ZoneType.EXIT_DOORWAY, ZoneType.BATHROOM_DOOR, ZoneType.ENTRY_DOOR}
     )
+    # Resting surfaces only. ``seating`` is omitted on purpose: a person lying
+    # across a chair or wheelchair stays open floor so the fall detector still runs.
     _FURNITURE_TYPES: frozenset[ZoneType] = frozenset({ZoneType.BED, ZoneType.COUCH_CHAIR})
 
     def __init__(
