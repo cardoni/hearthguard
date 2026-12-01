@@ -238,7 +238,11 @@ class DailyDigestService:
             "cameras_total": len(cameras),
         }
 
-        async with self._db.session() as session, session.begin():
+        async with (
+            self._db.session() as session,
+            session.begin(),
+            self._db.advisory_xact_lock(session, f"daily_digest:{home_id}:{local_date}"),
+        ):
             current = (
                 await session.execute(
                     select(DailyDigestRow).where(
