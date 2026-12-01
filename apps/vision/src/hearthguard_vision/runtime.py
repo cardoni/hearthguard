@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import math
 import os
 import signal
 import socket
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +37,7 @@ from hearthguard_core.db.models import (
     CameraRow,
     DeadManHeartbeatRow,
     HomeRow,
+    IncidentRow,
     RingAccountRow,
     VisionJobRow,
 )
@@ -51,6 +54,7 @@ from hearthguard_core.schemas import (
     Pose17,
     PowerSource,
     TelemetryEvent,
+    TelemetryEventType,
     ZonePolygon,
 )
 from hearthguard_ring_client.auth import (
@@ -394,8 +398,21 @@ class MultiHomeVisionRuntime:
         self._snapshot_providers: dict[str, PowerAwareSnapshotProvider] = {}
         self._history_poller = HistoryEventPoller(ring_client)
         self._homes: dict[str, _HomePipelineEntry] = {}
+        self._pending_telemetry: deque[TelemetryEvent] = deque(maxlen=200)
+        self._last_frame_ts_by_cam: dict[str, int] = {}
         self._token_cipher_ok: bool = True
         self.jobs_processed_total: int = 0
+
+    def resolve_camera_incident(
+        self, home_id: str, camera_id: str, resolution: str = "acknowledged"
+    ) -> None:
+        """Clear an in-memory camera INCIDENT state when acknowledged in Postgres."""
+        entry = self._homes.get(home_id)
+        if entry is None:
+            return
+        cam_rt = entry.pipeline.cameras.get(camera_id)
+        if cam_rt is not None and cam_rt.state_machine.state == CameraState.INCIDENT:
+            cam_rt.state_machine.resolve_incident(self._clock.now_ms(), resolution=resolution)
 
     @property
     def model_name(self) -> str:
@@ -419,6 +436,16 @@ class MultiHomeVisionRuntime:
             cam_rows = list(
                 (
                     await session.execute(select(CameraRow).where(CameraRow.home_id == home_id))
+                ).scalars()
+            )
+            open_inc_cams = set(
+                (
+                    await session.execute(
+                        select(IncidentRow.camera_id).where(
+                            IncidentRow.home_id == home_id,
+                            IncidentRow.status == "OPEN",
+                        )
+                    )
                 ).scalars()
             )
 
@@ -473,17 +500,34 @@ class MultiHomeVisionRuntime:
             return pipeline
 
         entry.pipeline.home_config = home_cfg
+        pending_inc_cams = {
+            ev.camera_id
+            for ev in self._pending_telemetry
+            if ev.home_id == home_id and ev.event_type == TelemetryEventType.INCIDENT_TRIGGERED
+        }
+        now_ms = self._clock.now_ms()
         for cam_cfg in cam_configs:
             cid = cam_cfg.camera_id
             prev_ts = entry.camera_updated_ms.get(cid)
             existing_rt = entry.pipeline.cameras.get(cid)
             if existing_rt is None:
                 entry.pipeline.register_camera(cam_cfg)
-            elif prev_ts != updated_map[cid]:
-                # Hot-swap zones & room metadata while preserving calibration & active state machine
-                existing_rt.config = cam_cfg
-                existing_rt.zone_classifier = ZoneClassifier(cam_cfg.zones, existing_rt.calibrator)
-                existing_rt.state_machine.config = cam_cfg
+            else:
+                if prev_ts != updated_map[cid]:
+                    # Hot-swap zones & room metadata while preserving calibration & active state machine
+                    existing_rt.config = cam_cfg
+                    existing_rt.zone_classifier = ZoneClassifier(
+                        cam_cfg.zones, existing_rt.calibrator
+                    )
+                    existing_rt.state_machine.config = cam_cfg
+                if (
+                    existing_rt.state_machine.state == CameraState.INCIDENT
+                    and cid not in open_inc_cams
+                    and cid not in pending_inc_cams
+                ):
+                    existing_rt.state_machine.resolve_incident(
+                        now_ms, resolution="db_synced_closed"
+                    )
             entry.camera_updated_ms[cid] = updated_map[cid]
 
         return entry.pipeline
@@ -871,22 +915,13 @@ class MultiHomeVisionRuntime:
                 camera_id=job.camera_id,
                 frames=frames,
                 from_watch_poll=(job.job_type == "snapshot_watch"),
+                preview_only=(source_kind == "cached_snapshot"),
             )
             emitted.extend(frame_events)
 
         now_ms = self._clock.now_ms()
-        if overlay_b64 is not None:
-            await self._persist_live_overlay(
-                camera_id=job.camera_id,
-                home_id=job.home_id,
-                camera_state=runtime.state_machine.state.value,
-                person_count=last_count,
-                inference_ms=last_ms,
-                source_kind=source_kind,
-                overlay_jpeg_b64=overlay_b64,
-                now_ms=now_ms,
-            )
-
+        # Deliver ADR-005 telemetry (including INCIDENT_TRIGGERED) BEFORE persisting live overlay so
+        # /dashboard never displays a phantom INCIDENT badge before /incidents records the incident.
         await self._deliver_telemetry_and_usage(
             home_id=job.home_id,
             org_id=pipeline.home_config.org_id,
@@ -904,6 +939,18 @@ class MultiHomeVisionRuntime:
             person_count=last_count,
             last_infer_ms=last_ms,
         )
+
+        if overlay_b64 is not None:
+            await self._persist_live_overlay(
+                camera_id=job.camera_id,
+                home_id=job.home_id,
+                camera_state=runtime.state_machine.state.value,
+                person_count=last_count,
+                inference_ms=last_ms,
+                source_kind=source_kind,
+                overlay_jpeg_b64=overlay_b64,
+                now_ms=now_ms,
+            )
 
         # Schedule follow-up WATCH snapshot poll if camera settled into WATCH
         if job.job_type != "synthetic_demo" and runtime.state_machine.state == CameraState.WATCH:
@@ -970,17 +1017,6 @@ class MultiHomeVisionRuntime:
             frames=[vf],
             from_watch_poll=False,
         )
-        if overlay_b64 is not None:
-            await self._persist_live_overlay(
-                camera_id=camera_id,
-                home_id=home_id,
-                camera_state=runtime.state_machine.state.value,
-                person_count=person_count,
-                inference_ms=infer_ms,
-                source_kind=source_kind,
-                overlay_jpeg_b64=overlay_b64,
-                now_ms=now_ms,
-            )
         await self._deliver_telemetry_and_usage(
             home_id=home_id,
             org_id=pipeline.home_config.org_id,
@@ -995,6 +1031,17 @@ class MultiHomeVisionRuntime:
             person_count=person_count,
             last_infer_ms=infer_ms,
         )
+        if overlay_b64 is not None:
+            await self._persist_live_overlay(
+                camera_id=camera_id,
+                home_id=home_id,
+                camera_state=runtime.state_machine.state.value,
+                person_count=person_count,
+                inference_ms=infer_ms,
+                source_kind=source_kind,
+                overlay_jpeg_b64=overlay_b64,
+                now_ms=now_ms,
+            )
         return {
             "camera_id": camera_id,
             "camera_state": runtime.state_machine.state.value,
@@ -1012,7 +1059,10 @@ class MultiHomeVisionRuntime:
         camera_id: str,
         frames: list[VideoFrame],
         from_watch_poll: bool,
+        preview_only: bool = False,
     ) -> tuple[str | None, int, float, float, list[TelemetryEvent]]:
+        from hearthguard_vision.pipeline import CameraPipelineResult
+
         runtime = pipeline.cameras[camera_id]
         emitted: list[TelemetryEvent] = []
         last_overlay_b64: str | None = None
@@ -1021,9 +1071,22 @@ class MultiHomeVisionRuntime:
         total_infer_ms = 0.0
 
         for idx, vf in enumerate(frames):
-            res = pipeline.process_frame(vf, from_watch_poll=from_watch_poll)
-            emitted.extend(res.events)
-            last_person_count = len(res.tracks)
+            prev_ts = self._last_frame_ts_by_cam.get(camera_id, 0)
+            is_backward_ts = prev_ts > 0 and vf.metadata.timestamp_ms <= prev_ts
+            if preview_only or is_backward_ts:
+                inf = pipeline._engine.infer(vf.image_bgr, vf.metadata.timestamp_ms)
+                res = CameraPipelineResult(
+                    camera_id=camera_id,
+                    timestamp_ms=vf.metadata.timestamp_ms,
+                    inference=inf,
+                )
+                last_person_count = len(inf.persons)
+            else:
+                self._last_frame_ts_by_cam[camera_id] = vf.metadata.timestamp_ms
+                res = pipeline.process_frame(vf, from_watch_poll=from_watch_poll)
+                emitted.extend(res.events)
+                last_person_count = len(res.tracks)
+
             last_infer_ms = res.inference.inference_ms
             total_infer_ms += res.inference.inference_ms
             if idx == len(frames) - 1:
@@ -1089,6 +1152,49 @@ class MultiHomeVisionRuntime:
                 delete(CameraLiveFrameRow).where(CameraLiveFrameRow.expires_at_ms < now_ms)
             )
 
+    async def flush_pending_telemetry(self) -> int:
+        """Deliver buffered ADR-005 telemetry events FIFO so transient backend outages never drop incidents."""
+        delivered = 0
+        if not self._pending_telemetry:
+            return 0
+
+        if self._telemetry_sink is not None:
+            while self._pending_telemetry:
+                ev = self._pending_telemetry[0]
+                await self._telemetry_sink(ev)
+                self._pending_telemetry.popleft()
+                delivered += 1
+            return delivered
+
+        if not self._backend_url:
+            self._pending_telemetry.clear()
+            return 0
+
+        headers = self._auth_headers()
+        while self._pending_telemetry:
+            ev = self._pending_telemetry[0]
+            try:
+                resp = await self._http.post(
+                    f"{self._backend_url}/v1/telemetry",
+                    json=ev.model_dump(mode="json"),
+                    headers=headers,
+                )
+                resp.raise_for_status()
+            except Exception as exc:
+                logger.error(
+                    "vision_telemetry_delivery_failed",
+                    backend_url=self._backend_url,
+                    event_type=ev.event_type.value,
+                    camera_id=ev.camera_id,
+                    pending_count=len(self._pending_telemetry),
+                    error_type=type(exc).__name__,
+                    error=str(exc),
+                )
+                raise
+            self._pending_telemetry.popleft()
+            delivered += 1
+        return delivered
+
     async def _deliver_telemetry_and_usage(
         self,
         *,
@@ -1114,25 +1220,22 @@ class MultiHomeVisionRuntime:
             "snapshot_fetches": 1 if (is_snapshot and frames_count > 0) else 0,
         }
 
+        if events:
+            self._pending_telemetry.extend(events)
+
         if self._telemetry_sink is not None:
-            for ev in events:
-                await self._telemetry_sink(ev)
+            await self.flush_pending_telemetry()
             if self._usage_sink is not None and frames_count > 0:
                 await self._usage_sink(usage_payload)
             return
 
         if not self._backend_url:
+            self._pending_telemetry.clear()
             return
 
-        headers = self._auth_headers()
-        for ev in events:
-            resp = await self._http.post(
-                f"{self._backend_url}/v1/telemetry",
-                json=ev.model_dump(mode="json"),
-                headers=headers,
-            )
-            resp.raise_for_status()
+        await self.flush_pending_telemetry()
 
+        headers = self._auth_headers()
         if frames_count > 0:
             usage_resp = await self._http.post(
                 f"{self._backend_url}/v1/internal/usage",
@@ -1194,6 +1297,7 @@ class MultiHomeVisionRuntime:
             "jobs_processed": self.jobs_processed_total,
             "homes_loaded": len(self._homes),
             "token_cipher_ok": self._token_cipher_ok,
+            "pending_telemetry": len(self._pending_telemetry),
         }
         async with self._db.session() as session, session.begin():
             row = await session.get(DeadManHeartbeatRow, "hearthguard-vision")
@@ -1259,8 +1363,12 @@ class MultiHomeVisionRuntime:
                 continue
 
             now_ms = self._clock.now_ms()
+            fresh_cutoff_ms = now_ms - 120_000
             async with self._db.session() as session, session.begin():
                 for trig in triggers:
+                    # Avoid cold-start flood of hours-old historical motion events
+                    if trig.timestamp_ms < fresh_cutoff_ms:
+                        continue
                     accepted, _ = await self._queue.dedupe_and_enqueue_webhook(
                         session,
                         request_id=trig.request_id,
@@ -1297,6 +1405,10 @@ class MultiHomeVisionRuntime:
                 did_work = None
 
             now_ms = self._clock.now_ms()
+            if self._pending_telemetry:
+                with contextlib.suppress(Exception):
+                    await self.flush_pending_telemetry()
+
             if now_ms - last_hb >= round(heartbeat_interval_sec * 1000):
                 try:
                     await self.record_heartbeat()

@@ -63,4 +63,4 @@ USER hearthguard
 
 EXPOSE 8080
 
-CMD ["uvicorn", "hearthguard_backend.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8080"]
+CMD ["python", "-m", "hearthguard_backend.server"]

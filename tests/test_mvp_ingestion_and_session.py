@@ -578,3 +578,249 @@ async def test_ring_client_retries_transient_connect_error_on_whep() -> None:
         assert "m=video" in sess.answer_sdp
     finally:
         await http_client.aclose()
+
+
+async def test_vision_telemetry_delivery_failure_buffers_incident_and_syncs_ack() -> None:
+    import pytest
+
+    from hearthguard_core.db.models import CameraLiveFrameRow, CameraRow, HomeRow
+    from hearthguard_core.db.queue import DurableJobQueue
+    from hearthguard_core.schemas import CameraState
+
+    clock = SimulatedClock(start_ms=1_764_460_800_000)
+    db = DatabaseManager("sqlite+aiosqlite:///:memory:")
+    await db.create_schema()
+    cipher = TokenCipher.from_b64_keyring({"k1": generate_encryption_key_b64()}, primary_kid="k1")
+    internal_key = "int_tel_buf_key"
+    admin_key = "adm_tel_buf_key"
+
+    app = create_app(
+        webhook_hmac_secret="wh_tel_buf",
+        internal_api_key=internal_key,
+        admin_api_key=admin_key,
+        db=db,
+        cipher=cipher,
+        clock=clock,
+    )
+    real_transport = httpx.ASGITransport(app=app)
+    fail_delivery = True
+
+    class _FlakyBackendTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if fail_delivery and request.url.path == "/v1/telemetry":
+                raise httpx.ConnectError("All connection attempts failed")
+            return await real_transport.handle_async_request(request)
+
+    flaky_http = httpx.AsyncClient(
+        transport=_FlakyBackendTransport(), base_url="http://backend.local"
+    )
+    api_http = httpx.AsyncClient(transport=real_transport, base_url="http://backend.local")
+    fake_ring = FakeRingPartnerServer(clock=clock)
+    ring_http = httpx.AsyncClient(transport=fake_ring.as_httpx_transport())
+    ring_client = RingPartnerClient(http_client=ring_http)
+    auth_cfg = RingAuthConfig(
+        client_id="cid_tel",
+        client_secret="csec_tel",
+        redirect_uri="https://app.example.com/auth/ring/callback",
+    )
+    vision = MultiHomeVisionRuntime(
+        db=db,
+        engine=_StandingPoseEngine(),
+        ring_client=ring_client,
+        cipher=cipher,
+        auth_config=auth_cfg,
+        backend_base_url="http://backend.local",
+        internal_api_key=internal_key,
+        http_client=flaky_http,
+        clock=clock,
+        worker_id="vision-flaky-1",
+    )
+    adm = {"Authorization": f"Bearer {admin_key}"}
+    try:
+        now_ms = clock.now_ms()
+        async with db.session() as session, session.begin():
+            session.add(
+                HomeRow(
+                    home_id="h_tel",
+                    display_name="Tel Test Home",
+                    created_at_ms=now_ms,
+                    updated_at_ms=now_ms,
+                )
+            )
+            session.add(
+                CameraRow(
+                    camera_id="cam_tel_1",
+                    home_id="h_tel",
+                    room_name="Living Room",
+                    provider="ring_partner",
+                    created_at_ms=now_ms,
+                    updated_at_ms=now_ms,
+                )
+            )
+            queue = DurableJobQueue(is_postgres=False)
+            await queue.enqueue_job(
+                session,
+                home_id="h_tel",
+                camera_id="cam_tel_1",
+                job_type="synthetic_demo",
+                payload={"scenario": "fall_drill"},
+                now_ms=now_ms,
+            )
+
+        # 1. When backend /v1/telemetry is unreachable, job raises, incident event stays buffered,
+        #    and no phantom INCIDENT live overlay is written to Postgres before delivery succeeds.
+        with pytest.raises(httpx.ConnectError):
+            await vision.process_one_job()
+
+        assert len(vision._pending_telemetry) >= 1
+        async with db.session() as session:
+            lf_before = await session.get(CameraLiveFrameRow, "cam_tel_1")
+        assert lf_before is None
+        incs_before = (await api_http.get("/v1/homes/h_tel/incidents", headers=adm)).json()[
+            "incidents"
+        ]
+        assert len(incs_before) == 0
+
+        # 2. Once backend is reachable, flushing pending telemetry creates the real IncidentRow.
+        fail_delivery = False
+        delivered = await vision.flush_pending_telemetry()
+        assert delivered >= 1
+        assert len(vision._pending_telemetry) == 0
+
+        incs_after = (await api_http.get("/v1/homes/h_tel/incidents", headers=adm)).json()[
+            "incidents"
+        ]
+        assert len(incs_after) == 1
+        inc_id = incs_after[0]["incident_id"]
+        assert incs_after[0]["status"] == "OPEN"
+
+        # Simulate persisted INCIDENT overlay while open
+        await vision._persist_live_overlay(
+            camera_id="cam_tel_1",
+            home_id="h_tel",
+            camera_state="INCIDENT",
+            person_count=1,
+            inference_ms=5.0,
+            source_kind="rtsps_live",
+            overlay_jpeg_b64="dGVzdA==",
+            now_ms=clock.now_ms(),
+        )
+
+        # 3. Acknowledging the incident clears the live overlay INCIDENT badge and resets vision's state machine.
+        r_ack = await api_http.post(
+            f"/v1/homes/h_tel/incidents/{inc_id}/ack",
+            json={"action": "false_alarm"},
+            headers=adm,
+        )
+        assert r_ack.status_code == 200
+
+        async with db.session() as session:
+            lf_after = await session.get(CameraLiveFrameRow, "cam_tel_1")
+        assert lf_after is not None
+        assert lf_after.camera_state == "ACTIVE"
+
+        pipeline = await vision._sync_home_pipeline("h_tel")
+        assert pipeline.cameras["cam_tel_1"].state_machine.state == CameraState.ACTIVE
+    finally:
+        await vision.aclose()
+        await flaky_http.aclose()
+        await api_http.aclose()
+        await ring_http.aclose()
+        await db.dispose()
+
+
+async def test_history_snapshot_dedup_and_dual_stack_socket_binding() -> None:
+    import cv2
+
+    from hearthguard_backend.server import _bind_dual_stack_socket
+    from hearthguard_core.schemas import PowerSource
+    from hearthguard_ring_client.transports import PowerAwareSnapshotProvider
+
+    clock = SimulatedClock(start_ms=1_764_460_800_000)
+    ok, buf = cv2.imencode(".jpg", np.full((120, 160, 3), 88, dtype=np.uint8))
+    assert ok
+    fixed_hist_jpeg = bytes(buf.tobytes())
+    ev_start = clock.now_ms() - 60_000
+    ev_end = clock.now_ms() - 40_000
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "type": "history-events",
+                            "id": "hist_dedup_01",
+                            "attributes": {
+                                "event_type": "motion",
+                                "start": ev_start,
+                                "end": ev_end,
+                            },
+                        }
+                    ]
+                },
+                request=request,
+            )
+        if request.url.path.endswith("/media/image/download"):
+            import json as _json
+
+            ts = int(_json.loads(request.content.decode("utf-8")).get("timestamp") or 0)
+            if ev_start <= ts <= ev_end:
+                return httpx.Response(
+                    200,
+                    content=fixed_hist_jpeg,
+                    headers={"Content-Type": "image/jpeg"},
+                    request=request,
+                )
+            return httpx.Response(404, json={"error": "no_recording_at_now"}, request=request)
+        return httpx.Response(404, request=request)
+
+    ring_http = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    ring_client = RingPartnerClient(http_client=ring_http)
+    provider = PowerAwareSnapshotProvider(ring_client=ring_client, rtsps_probe_fn=None)
+    try:
+        first = await provider.fetch_watch_snapshot(
+            access_token="tok_dedup",
+            device_id="cam_hist_dedup",
+            home_id="h1",
+            power_source=PowerSource.WIRED,
+            timestamp_ms=clock.now_ms(),
+            force_live_probe=False,
+        )
+        assert first.frame is not None
+        assert first.is_fresh is True
+        assert first.source_kind == "history_snapshot"
+
+        # Second background watch poll with the exact same unchanged historical JPEG must not treat it as fresh
+        second = await provider.fetch_watch_snapshot(
+            access_token="tok_dedup",
+            device_id="cam_hist_dedup",
+            home_id="h1",
+            power_source=PowerSource.WIRED,
+            timestamp_ms=clock.now_ms() + 15_000,
+            force_live_probe=False,
+        )
+        assert second.frame is None
+        assert second.is_fresh is False
+
+        # Manual probe still gets the cached_snapshot preview cleanly
+        third = await provider.fetch_watch_snapshot(
+            access_token="tok_dedup",
+            device_id="cam_hist_dedup",
+            home_id="h1",
+            power_source=PowerSource.WIRED,
+            timestamp_ms=clock.now_ms() + 30_000,
+            force_live_probe=True,
+        )
+        assert third.frame is not None
+        assert third.is_fresh is False
+        assert third.source_kind == "cached_snapshot"
+    finally:
+        await ring_http.aclose()
+
+    sock = _bind_dual_stack_socket(0)
+    try:
+        assert sock.getsockname()[1] > 0
+    finally:
+        sock.close()

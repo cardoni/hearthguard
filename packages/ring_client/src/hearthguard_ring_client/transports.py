@@ -341,6 +341,8 @@ class PowerAwareSnapshotProvider:
                     except Exception:
                         hist_img = None
                     if hist_img:
+                        hist_digest = hashlib.sha256(hist_img).hexdigest()
+                        prev_digest = self._last_hash_by_device.get(device_id)
                         decoded_hist = self._decode_jpeg_to_video_frame(
                             hist_img,
                             device_id=device_id,
@@ -348,14 +350,16 @@ class PowerAwareSnapshotProvider:
                             timestamp_ms=ts_try,
                         )
                         if decoded_hist is not None:
-                            self._last_hash_by_device[device_id] = hashlib.sha256(
-                                hist_img
-                            ).hexdigest()
-                            return SnapshotResult(
-                                frame=decoded_hist,
-                                is_fresh=True,
-                                source_kind="history_snapshot",
-                            )
+                            if hist_digest != prev_digest:
+                                self._last_hash_by_device[device_id] = hist_digest
+                                return SnapshotResult(
+                                    frame=decoded_hist,
+                                    is_fresh=True,
+                                    source_kind="history_snapshot",
+                                )
+                            stale_frame = decoded_hist
+                            logger.info("ring_history_snapshot_unchanged", device_id=device_id)
+                            break
 
         # Fallback path: 1-keyframe RTSPS micro-probe ONLY for wired cameras (or manual dashboard probe)
         if power_source == PowerSource.BATTERY and not force_live_probe:

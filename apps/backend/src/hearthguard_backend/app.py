@@ -812,6 +812,27 @@ def create_app(
             )
         return embedded_vision_ref[0]
 
+    async def _clear_camera_incident_if_none_open(home_id: str, camera_id: str) -> None:
+        """Reset `CameraLiveFrameRow.camera_state` & embedded state machine once no OPEN incident remains."""
+        async with active_db.session() as session, session.begin():
+            still_open = (
+                await session.execute(
+                    select(IncidentRow.incident_id)
+                    .where(
+                        IncidentRow.home_id == home_id,
+                        IncidentRow.camera_id == camera_id,
+                        IncidentRow.status == "OPEN",
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if still_open is None:
+                lf = await session.get(CameraLiveFrameRow, camera_id)
+                if lf is not None and lf.camera_state == "INCIDENT":
+                    lf.camera_state = "ACTIVE"
+        if still_open is None and embedded_vision_ref:
+            embedded_vision_ref[0].resolve_camera_incident(home_id, camera_id)
+
     active_bg_tasks = (
         enable_background_tasks
         if enable_background_tasks is not None
@@ -964,7 +985,7 @@ def create_app(
 
         job_type: str | None = None
         if (
-            event_type == "motion_detected"
+            event_type in ("motion_detected", "motion")
             and sub_type in ("human", "motion", "")
             and camera_id is not None
         ):
@@ -2091,6 +2112,7 @@ def create_app(
         )
         if updated is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found")
+        await _clear_camera_incident_if_none_open(updated.home_id, updated.camera_id)
         return {
             "incident_id": updated.incident_id,
             "status": updated.status,
@@ -2832,6 +2854,16 @@ def create_app(
             )
 
             heartbeats = list((await session.execute(select(DeadManHeartbeatRow))).scalars())
+            open_incident_cams = set(
+                (
+                    await session.execute(
+                        select(IncidentRow.camera_id).where(
+                            IncidentRow.home_id == home_id,
+                            IncidentRow.status == "OPEN",
+                        )
+                    )
+                ).scalars()
+            )
 
         hb_by_name = {hb.service_name: hb for hb in heartbeats}
 
@@ -2867,7 +2899,11 @@ def create_app(
         frames_by_cam = {
             f.camera_id: {
                 "camera_id": f.camera_id,
-                "camera_state": f.camera_state,
+                "camera_state": (
+                    "ACTIVE"
+                    if (f.camera_state == "INCIDENT" and f.camera_id not in open_incident_cams)
+                    else f.camera_state
+                ),
                 "person_count": f.person_count,
                 "inference_ms": f.inference_ms,
                 "source_kind": f.source_kind,
@@ -3350,6 +3386,7 @@ def create_app(
         )
         if updated is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found")
+        await _clear_camera_incident_if_none_open(updated.home_id, updated.camera_id)
         return {
             "incident_id": updated.incident_id,
             "status": updated.status,
