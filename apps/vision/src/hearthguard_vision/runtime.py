@@ -1102,7 +1102,8 @@ class MultiHomeVisionRuntime:
         try:
             if job.job_type == "synthetic_demo":
                 scenario = str(payload.get("scenario") or "walk_through")
-                base_ts = self._clock.now_ms()
+                prev_cam_ts = self._last_frame_ts_by_cam.get(job.camera_id, 0)
+                base_ts = max(self._clock.now_ms(), prev_cam_ts + 1_000)
                 emitted.extend(runtime.state_machine.on_motion_trigger(base_ts, "human"))
                 frames, drill_engine = build_synthetic_drill_sequence(
                     camera_id=job.camera_id,
