@@ -562,6 +562,40 @@ class AnalyzedMediaChunkRow(Base):
     analyzed_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
 
+class UserAccountRow(Base):
+    """Pre-registered user account matched by verified Google/Apple OIDC email or subject ID.
+
+    Public self-signup is disabled by default (`HEARTHGUARD_OAUTH_ALLOW_SIGNUP=false`):
+    only existing enabled users in this table can sign in via Google or Apple.
+    """
+
+    __tablename__ = "users"
+    __table_args__ = (
+        Index("ux_users_email", "email", unique=True),
+        Index("ix_users_google_sub", "google_sub"),
+        Index("ix_users_apple_sub", "apple_sub"),
+        Index("ix_users_home_id", "home_id"),
+    )
+
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    email: Mapped[str] = mapped_column(String(256), nullable=False)
+    display_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    role: Mapped[str] = mapped_column(String(24), nullable=False, default="family_admin")
+    org_id: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="family_default", index=True
+    )
+    home_id: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("homes.home_id", ondelete="SET NULL"), nullable=True
+    )
+    google_sub: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    apple_sub: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    last_login_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    last_login_provider: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    created_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
 def row_to_dict(row: Base) -> dict[str, Any]:
     """Utility serializer for structured logging and diagnostics (never log raw tokens)."""
     return {c.name: getattr(row, c.name) for c in row.__table__.columns}

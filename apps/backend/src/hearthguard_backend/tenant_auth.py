@@ -26,6 +26,8 @@ class TenantPrincipal:
     home_id: str | None
     token_id: str | None
     label: str
+    email: str | None = None
+    auth_provider: str | None = None
 
     def can_access_home(
         self,

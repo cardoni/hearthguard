@@ -4,6 +4,7 @@ import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { AuthenticatedPageGate } from "@/components/AuthGateCard";
 import { useAuth } from "@/context/AuthContext";
 import {
+  type AuthorizedUserItem,
   type CaregiverScheduleItem,
   type ContactItem,
   type HomePreferences,
@@ -11,14 +12,17 @@ import {
   createHomeToken,
   deleteCaregiverSchedule,
   deleteHomeContact,
+  deleteHomeUser,
   fetchHomeContacts,
   fetchHomePreferences,
   fetchHomeSchedules,
   fetchHomeTokens,
+  fetchHomeUsers,
   revokeHomeToken,
   updateHomePreferences,
   upsertCaregiverSchedule,
   upsertHomeContact,
+  upsertHomeUser,
 } from "@/lib/api";
 import { formatClock24To12, formatRoleLabel } from "@/lib/humanize";
 
@@ -80,6 +84,7 @@ export function CareAndAccessClient() {
   const [contacts, setContacts] = useState<ContactItem[]>([]);
   const [schedules, setSchedules] = useState<CaregiverScheduleItem[]>([]);
   const [tokens, setTokens] = useState<HomeTokenItem[]>([]);
+  const [authorizedUsers, setAuthorizedUsers] = useState<AuthorizedUserItem[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -96,6 +101,11 @@ export function CareAndAccessClient() {
   const [sStart, setSStart] = useState("09:00");
   const [sEnd, setSEnd] = useState("11:00");
   const [sGrace, setSGrace] = useState("20");
+
+  // Authorized Google/Apple email form
+  const [uName, setUName] = useState("");
+  const [uEmail, setUEmail] = useState("");
+  const [uRole, setURole] = useState<"family_admin" | "family_viewer">("family_admin");
 
   // Family passkey form
   const [tLabel, setTLabel] = useState("Family Member Phone");
@@ -115,16 +125,18 @@ export function CareAndAccessClient() {
   const loadAll = useCallback(async () => {
     if (!activeHomeId || !accessToken) return;
     try {
-      const [pData, cList, sList, tList] = await Promise.all([
+      const [pData, cList, sList, tList, uList] = await Promise.all([
         fetchHomePreferences(activeHomeId, accessToken).catch(() => null),
         fetchHomeContacts(activeHomeId, accessToken),
         fetchHomeSchedules(activeHomeId, accessToken),
         fetchHomeTokens(activeHomeId, accessToken),
+        fetchHomeUsers(activeHomeId, accessToken).catch(() => []),
       ]);
       if (pData) setPrefs(pData);
       setContacts(cList);
       setSchedules(sList);
       setTokens(tList);
+      setAuthorizedUsers(uList);
       setError(null);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Failed to load settings.");
@@ -226,6 +238,31 @@ export function CareAndAccessClient() {
     }
   }
 
+  async function handleAddAuthorizedUser(e: FormEvent) {
+    e.preventDefault();
+    if (!activeHomeId || !accessToken || !uEmail.trim() || !uName.trim()) return;
+    try {
+      const saved = await upsertHomeUser(
+        activeHomeId,
+        {
+          email: uEmail.trim(),
+          display_name: uName.trim(),
+          role: uRole,
+          enabled: true,
+        },
+        accessToken
+      );
+      setUName("");
+      setUEmail("");
+      setNotice(
+        `Authorized ${saved.email} to sign in with Google or Apple for ${activeHome?.display_name ?? "this home"}.`
+      );
+      await loadAll();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Unable to authorize family email.");
+    }
+  }
+
   async function handleCreatePasskey(e: FormEvent) {
     e.preventDefault();
     if (!activeHomeId || !accessToken || !tLabel.trim()) return;
@@ -275,7 +312,7 @@ export function CareAndAccessClient() {
               { id: "rules", label: "Alert Preferences" },
               { id: "contacts", label: `Family Call List (${contacts.length})` },
               { id: "visits", label: `Caregiver Schedules (${schedules.length})` },
-              { id: "family", label: `Family Invites (${tokens.length})` },
+              { id: "family", label: `Family Access (${authorizedUsers.length + tokens.length})` },
             ] as const
           ).map((item) => (
             <button
@@ -821,113 +858,224 @@ export function CareAndAccessClient() {
           </div>
         )}
 
-        {/* TAB 4: Family Access & Invite Links */}
+        {/* TAB 4: Family Access (Google/Apple Sign-In Emails + Family Passkeys) */}
         {tab === "family" && (
-          <div className="card">
-            <h2 style={{ marginTop: 0 }}>Family Access &amp; 1-Click Invite Links</h2>
-            <p className="muted" style={{ marginTop: 0 }}>
-              Invite relatives or trusted caregivers to view{" "}
-              <strong>{activeHome?.display_name}</strong> with scoped passkeys that can be revoked
-              anytime.
-            </p>
+          <div style={{ display: "flex", flexDirection: "column", gap: "1.25rem" }}>
+            <div className="card">
+              <h2 style={{ marginTop: 0 }}>Google &amp; Apple Sign-In Accounts</h2>
+              <p className="muted" style={{ marginTop: 0 }}>
+                Add family members&apos; email addresses below so they can sign in to{" "}
+                <strong>{activeHome?.display_name}</strong> with their Google or Apple account.
+                Public self-signup is closed &mdash; only emails listed here (or owner admins) are
+                allowed in.
+              </p>
 
-            {mintedToken && (
-              <div className="banner banner-ok" role="region" aria-label="Newly created invite">
-                <div>
-                  <strong>1-Click Family Sign-In Link (copy now &mdash; shown once):</strong>
-                  <div style={{ marginTop: "0.4rem" }}>
-                    <code className="code-chip">{shareUrl || mintedToken}</code>
+              {canWrite && (
+                <form onSubmit={handleAddAuthorizedUser}>
+                  <div className="actions-grid three-col" style={{ marginTop: 0 }}>
+                    <label htmlFor="oauth-user-name">
+                      <span className="muted">Family Member Name</span>
+                      <input
+                        id="oauth-user-name"
+                        type="text"
+                        className="field-input"
+                        value={uName}
+                        onChange={(e) => setUName(e.target.value)}
+                        placeholder="e.g. Alex"
+                        required
+                      />
+                    </label>
+                    <label htmlFor="oauth-user-email">
+                      <span className="muted">Google or Apple Email</span>
+                      <input
+                        id="oauth-user-email"
+                        type="email"
+                        className="field-input"
+                        value={uEmail}
+                        onChange={(e) => setUEmail(e.target.value)}
+                        placeholder="alex@example.com"
+                        required
+                      />
+                    </label>
+                    <label htmlFor="oauth-user-role">
+                      <span className="muted">Permission Level</span>
+                      <select
+                        id="oauth-user-role"
+                        className="field-input"
+                        value={uRole}
+                        onChange={(e) =>
+                          setURole(e.target.value as "family_admin" | "family_viewer")
+                        }
+                      >
+                        <option value="family_admin">Family Admin (full controls &amp; alerts)</option>
+                        <option value="family_viewer">Family Member (read-only reassurance)</option>
+                      </select>
+                    </label>
                   </div>
-                </div>
-                {shareUrl && (
-                  <div className="inline-actions" style={{ marginTop: "0.65rem" }}>
+                  <div className="inline-actions" style={{ marginTop: "0.9rem" }}>
                     <button
-                      type="button"
-                      className="btn btn-secondary btn-sm btn-pill"
-                      onClick={() => {
-                        void navigator.clipboard?.writeText(shareUrl);
-                        setNotice("Copied 1-click family invite link to clipboard.");
-                      }}
+                      id="add-oauth-user-btn"
+                      type="submit"
+                      className="btn btn-primary btn-pill"
                     >
-                      Copy Invite Link
+                      Authorize Email for Sign-In
                     </button>
                   </div>
-                )}
-              </div>
-            )}
+                </form>
+              )}
 
-            {canWrite && (
-              <form onSubmit={handleCreatePasskey}>
-                <div className="actions-grid two-col" style={{ marginTop: 0 }}>
-                  <label htmlFor="token-label">
-                    <span className="muted">Family Member or Device Label</span>
-                    <input
-                      id="token-label"
-                      type="text"
-                      className="field-input"
-                      value={tLabel}
-                      onChange={(e) => setTLabel(e.target.value)}
-                      required
-                    />
-                  </label>
-                  <label htmlFor="token-role">
-                    <span className="muted">Permission Level</span>
-                    <select
-                      id="token-role"
-                      className="field-input"
-                      value={tRole}
-                      onChange={(e) =>
-                        setTRole(e.target.value as "family_admin" | "family_viewer")
-                      }
-                    >
-                      <option value="family_admin">Family Admin (full controls &amp; alerts)</option>
-                      <option value="family_viewer">Family Member (read-only reassurance)</option>
-                    </select>
-                  </label>
-                </div>
-                <div className="inline-actions" style={{ marginTop: "0.9rem" }}>
-                  <button
-                    id="mint-passkey-btn"
-                    type="submit"
-                    className="btn btn-primary btn-pill"
-                  >
-                    Create 90-Day Family Invite
-                  </button>
-                </div>
-              </form>
-            )}
+              {authorizedUsers.length === 0 ? (
+                <p className="small-dim" style={{ marginTop: "1rem", marginBottom: 0 }}>
+                  No home-specific sign-in emails added yet. Add a family member&apos;s Google or
+                  Apple email above.
+                </p>
+              ) : (
+                <ul className="clean-list" style={{ marginTop: "1.15rem" }}>
+                  {authorizedUsers.map((u) => (
+                    <li key={u.user_id}>
+                      <div className="card-header-row" style={{ marginBottom: "0.2rem" }}>
+                        <span>
+                          <strong>{u.display_name}</strong>{" "}
+                          <code className="code-chip">{u.email}</code>{" "}
+                          <span className="small-dim">&middot; {formatRoleLabel(u.role)}</span>
+                        </span>
+                        {canWrite && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm btn-pill"
+                            onClick={() =>
+                              activeHomeId &&
+                              deleteHomeUser(activeHomeId, u.user_id, accessToken).then(loadAll)
+                            }
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
+                      <div className="small-dim">
+                        Linked:{" "}
+                        {[
+                          u.google_linked ? "Google" : null,
+                          u.apple_linked ? "Apple" : null,
+                        ]
+                          .filter(Boolean)
+                          .join(" & ") || "Waiting for first sign-in"}
+                        {u.last_login_at_ms
+                          ? ` • Last signed in ${new Date(u.last_login_at_ms).toLocaleDateString()}`
+                          : ""}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
 
-            {tokens.length > 0 && (
-              <ul className="clean-list" style={{ marginTop: "1.25rem" }}>
-                {tokens.map((t) => (
-                  <li key={t.token_id}>
-                    <div className="card-header-row" style={{ marginBottom: 0 }}>
-                      <span>
-                        <strong>{t.label}</strong> &middot; {formatRoleLabel(t.role)}{" "}
-                        <code className="code-chip">{t.token_prefix}...</code>
-                        {t.revoked_at_ms ? (
-                          <span className="status-badge status-danger" style={{ marginLeft: 8 }}>
-                            Revoked
-                          </span>
-                        ) : null}
-                      </span>
-                      {canWrite && !t.revoked_at_ms && (
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm btn-pill"
-                          onClick={() =>
-                            activeHomeId &&
-                            revokeHomeToken(activeHomeId, t.token_id, accessToken).then(loadAll)
-                          }
-                        >
-                          Revoke
-                        </button>
-                      )}
+            <div className="card">
+              <h2 style={{ marginTop: 0 }}>Family Passkeys &amp; 1-Click Invite Links</h2>
+              <p className="muted" style={{ marginTop: 0 }}>
+                Need a quick device passkey for a relative or trusted caregiver without using Google
+                or Apple? Create a scoped passkey for <strong>{activeHome?.display_name}</strong>{" "}
+                that can be revoked anytime.
+              </p>
+
+              {mintedToken && (
+                <div className="banner banner-ok" role="region" aria-label="Newly created invite">
+                  <div>
+                    <strong>1-Click Family Sign-In Link (copy now &mdash; shown once):</strong>
+                    <div style={{ marginTop: "0.4rem" }}>
+                      <code className="code-chip">{shareUrl || mintedToken}</code>
                     </div>
-                  </li>
-                ))}
-              </ul>
-            )}
+                  </div>
+                  {shareUrl && (
+                    <div className="inline-actions" style={{ marginTop: "0.65rem" }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm btn-pill"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(shareUrl);
+                          setNotice("Copied 1-click family invite link to clipboard.");
+                        }}
+                      >
+                        Copy Invite Link
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {canWrite && (
+                <form onSubmit={handleCreatePasskey}>
+                  <div className="actions-grid two-col" style={{ marginTop: 0 }}>
+                    <label htmlFor="token-label">
+                      <span className="muted">Family Member or Device Label</span>
+                      <input
+                        id="token-label"
+                        type="text"
+                        className="field-input"
+                        value={tLabel}
+                        onChange={(e) => setTLabel(e.target.value)}
+                        required
+                      />
+                    </label>
+                    <label htmlFor="token-role">
+                      <span className="muted">Permission Level</span>
+                      <select
+                        id="token-role"
+                        className="field-input"
+                        value={tRole}
+                        onChange={(e) =>
+                          setTRole(e.target.value as "family_admin" | "family_viewer")
+                        }
+                      >
+                        <option value="family_admin">Family Admin (full controls &amp; alerts)</option>
+                        <option value="family_viewer">Family Member (read-only reassurance)</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div className="inline-actions" style={{ marginTop: "0.9rem" }}>
+                    <button
+                      id="mint-passkey-btn"
+                      type="submit"
+                      className="btn btn-primary btn-pill"
+                    >
+                      Create 90-Day Family Passkey
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {tokens.length > 0 && (
+                <ul className="clean-list" style={{ marginTop: "1.25rem" }}>
+                  {tokens.map((t) => (
+                    <li key={t.token_id}>
+                      <div className="card-header-row" style={{ marginBottom: 0 }}>
+                        <span>
+                          <strong>{t.label}</strong> &middot; {formatRoleLabel(t.role)}{" "}
+                          <code className="code-chip">{t.token_prefix}...</code>
+                          {t.revoked_at_ms ? (
+                            <span className="status-badge status-danger" style={{ marginLeft: 8 }}>
+                              Revoked
+                            </span>
+                          ) : null}
+                        </span>
+                        {canWrite && !t.revoked_at_ms && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm btn-pill"
+                            onClick={() =>
+                              activeHomeId &&
+                              revokeHomeToken(activeHomeId, t.token_id, accessToken).then(loadAll)
+                            }
+                          >
+                            Revoke
+                          </button>
+                        )}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           </div>
         )}
       </section>
