@@ -178,7 +178,10 @@ export function WhepLiveStreamPanel({
   }, [streamState, autoPose, captureAndIngestFrame]);
 
   return (
-    <div className="card" style={{ border: "1px solid #3b82f6", marginBottom: "1rem" }}>
+    <div
+      className="card-elevated"
+      style={{ border: "1.5px solid var(--brand-terracotta-border)", marginBottom: "1.1rem" }}
+    >
       <div className="card-header-row">
         <div>
           <h3 style={{ margin: 0 }}>Live Video-Only Stream: {cameraName}</h3>
@@ -191,27 +194,31 @@ export function WhepLiveStreamPanel({
         <div className="inline-actions">
           <button
             type="button"
-            className={`btn btn-sm ${autoPose ? "btn-ok" : "btn-secondary"}`}
+            className={`btn btn-sm btn-pill ${autoPose ? "btn-ok" : "btn-secondary"}`}
             onClick={() => setAutoPose((v) => !v)}
           >
             {autoPose ? "Live Pose Sampling: ON" : "Live Pose Sampling: OFF"}
           </button>
           <button
             type="button"
-            className="btn btn-primary btn-sm"
+            className="btn btn-primary btn-sm btn-pill"
             onClick={() => void captureAndIngestFrame()}
             disabled={streamState !== "live" || capturing}
           >
             {capturing ? "Analyzing..." : "Capture & Run Pose Check"}
           </button>
           {streamState !== "live" && streamState !== "connecting" && (
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => void startStream()}>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm btn-pill"
+              onClick={() => void startStream()}
+            >
               Reconnect
             </button>
           )}
           <button
             type="button"
-            className="btn btn-secondary btn-sm"
+            className="btn btn-secondary btn-sm btn-pill"
             onClick={() => {
               void stopStream();
               onClose?.();
@@ -228,7 +235,14 @@ export function WhepLiveStreamPanel({
         </div>
       )}
 
-      <div style={{ marginTop: "0.65rem", background: "#050914", borderRadius: "10px", overflow: "hidden" }}>
+      <div
+        style={{
+          marginTop: "0.75rem",
+          background: "var(--media-bg)",
+          borderRadius: "12px",
+          overflow: "hidden",
+        }}
+      >
         <video
           ref={videoRef}
           muted

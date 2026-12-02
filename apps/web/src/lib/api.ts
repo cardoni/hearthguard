@@ -138,6 +138,8 @@ export interface DailyDigestSummary {
   digest_id: string;
   local_date: string;
   summary_text: string;
+  narrative_text?: string | null;
+  metrics?: Record<string, unknown>;
   delivered_channels?: string[];
   sent_at_ms: number;
   notified_at_ms?: number | null;
@@ -977,4 +979,218 @@ export async function ingestLiveCameraFrame(
   }
   const data = (await res.json()) as { status: string; live_frame: LiveCameraFrame };
   return data.live_frame;
+}
+
+/* ==========================================================================
+   Phase 5: Alert Preferences, Today & Night Timeline, Ask HearthGuard & Trends
+   ========================================================================== */
+
+export interface HomePreferences {
+  home_id: string;
+  display_name: string;
+  timezone: string;
+  incident_retention_days: number;
+  morning_deadline_local: string;
+  max_quiet_hours: number;
+  bathroom_max_minutes: number;
+  night_window_start_local: string;
+  night_window_end_local: string;
+  night_out_of_bed_max_minutes: number;
+  night_restlessness_threshold: number;
+  daily_digest_local: string;
+  morning_deadline_enabled: boolean;
+  max_quiet_hours_enabled: boolean;
+  bathroom_dwell_enabled: boolean;
+  night_out_of_bed_enabled: boolean;
+  night_door_alert_enabled: boolean;
+  night_restlessness_enabled: boolean;
+  caregiver_schedule_alerts_enabled: boolean;
+  daily_digest_enabled: boolean;
+}
+
+export interface OvernightTripItem {
+  start_ms: number;
+  end_ms: number;
+  time_label: string;
+  duration_minutes: number;
+  rooms: string[];
+  door_opened: boolean;
+}
+
+export interface OvernightStory {
+  status: "quiet" | "unusual" | string;
+  window_label: string;
+  trip_count: number;
+  threshold: number;
+  alerts_fired: number;
+  headline: string;
+  summary: string;
+  trips: OvernightTripItem[];
+}
+
+export interface TimelineMomentItem {
+  id: string;
+  timestamp_ms: number;
+  time_label: string;
+  category: "routine" | "activity" | "caregiver" | "safety" | "alert" | "incident" | "doorway" | "night" | string;
+  severity: "ok" | "info" | "warning" | "danger" | string;
+  room_name: string;
+  title: string;
+  detail: string;
+  incident_id?: string;
+}
+
+export interface HomeTimelineView {
+  home_id: string;
+  display_name: string;
+  local_date: string;
+  timezone: string;
+  overnight: OvernightStory;
+  moments: TimelineMomentItem[];
+}
+
+export interface AskHearthGuardResponse {
+  question: string;
+  answer: string;
+  grounding: "structured_telemetry" | "face_blurred_vlm" | string;
+  confidence: "high" | "medium" | "limited" | string;
+  cited_moments: TimelineMomentItem[];
+  attached_frame_b64: string | null;
+  coverage_note: string;
+  suggested_followups: string[];
+  disclaimer: string;
+}
+
+export interface TrendDailyPoint {
+  local_date: string;
+  label: string;
+  first_activity_min: number | null;
+  last_activity_min: number | null;
+  overnight_trips: number;
+  activity_events: number;
+  active_rooms: number;
+  near_misses: number;
+  incidents: number;
+  visits: number;
+}
+
+export interface TrendObservationItem {
+  id: string;
+  category: string;
+  severity: "steady" | "noteworthy" | "attention" | string;
+  title: string;
+  summary: string;
+}
+
+export interface DoctorSummaryView {
+  home_display_name: string;
+  period_days: number;
+  period_label: string;
+  generated_at_ms: number;
+  headline: string;
+  highlights: string[];
+  metrics: {
+    days_observed: number;
+    avg_morning_start_label: string;
+    morning_drift_minutes: number;
+    avg_overnight_trips: number;
+    restless_nights_count: number;
+    incident_count: number;
+    near_miss_count: number;
+    caregiver_visit_count: number;
+  };
+  recent_notable_events: { date: string; kind: string; summary: string }[];
+  disclaimer: string;
+}
+
+export interface HomeTrendsView {
+  home_id: string;
+  display_name: string;
+  days: number;
+  daily_points: TrendDailyPoint[];
+  observations: TrendObservationItem[];
+  doctor_summary: DoctorSummaryView;
+}
+
+export async function fetchHomePreferences(
+  homeId: string,
+  accessToken: string
+): Promise<HomePreferences> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/preferences`, {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to load alert preferences"));
+  }
+  return (await res.json()) as HomePreferences;
+}
+
+export async function updateHomePreferences(
+  homeId: string,
+  payload: Partial<Omit<HomePreferences, "home_id" | "display_name" | "timezone">>,
+  accessToken: string
+): Promise<HomePreferences> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/preferences`, {
+    method: "PUT",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Failed to save alert preferences"));
+  }
+  return (await res.json()) as HomePreferences;
+}
+
+export async function fetchHomeTimeline(
+  homeId: string,
+  accessToken: string,
+  localDate?: string
+): Promise<HomeTimelineView> {
+  const query = localDate ? `?date=${encodeURIComponent(localDate)}` : "";
+  const res = await fetch(
+    `${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/timeline${query}`,
+    {
+      headers: authHeaders(accessToken),
+      cache: "no-store",
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to load daily timeline"));
+  }
+  return (await res.json()) as HomeTimelineView;
+}
+
+export async function askHearthGuard(
+  homeId: string,
+  question: string,
+  accessToken: string
+): Promise<AskHearthGuardResponse> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/ask`, {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify({ question }),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to answer question right now"));
+  }
+  return (await res.json()) as AskHearthGuardResponse;
+}
+
+export async function fetchHomeTrends(
+  homeId: string,
+  accessToken: string,
+  days = 56
+): Promise<HomeTrendsView> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/trends?days=${days}`,
+    {
+      headers: authHeaders(accessToken),
+      cache: "no-store",
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to load routine trends"));
+  }
+  return (await res.json()) as HomeTrendsView;
 }

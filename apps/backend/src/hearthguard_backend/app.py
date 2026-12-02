@@ -51,6 +51,7 @@ from hearthguard_backend.deadman import DeadManWatchdog
 from hearthguard_backend.debug_overlay import DEBUG_LIVE_HTML, DebugCameraFrame, DebugFrameHub
 from hearthguard_backend.digest import DailyDigestService
 from hearthguard_backend.incidents import AckAction, IncidentEscalationService
+from hearthguard_backend.insights import HomeInsightsService
 from hearthguard_backend.notifiers import (
     NotificationDispatcher,
     TwilioRestDispatcher,
@@ -63,6 +64,7 @@ from hearthguard_backend.tenant_auth import TenantPrincipal, TenantRole, TenantT
 from hearthguard_backend.token_refresher import RefreshStatus, RingTokenRefresher
 from hearthguard_backend.visits import CaregiverVisitService
 from hearthguard_core.clock import Clock, SystemClock
+from hearthguard_core.config import DetectionThresholds
 from hearthguard_core.crypto import TokenCipher, TokenCryptoError, generate_encryption_key_b64
 from hearthguard_core.db.models import (
     ActivityAlertRow,
@@ -221,6 +223,30 @@ class WhepDeleteRequest(BaseModel):
 
 class FrameIngestRequest(BaseModel):
     frame_jpeg_b64: str = Field(min_length=32, max_length=4_000_000)
+
+
+class HomePreferencesUpdateRequest(BaseModel):
+    morning_deadline_local: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+    max_quiet_hours: float | None = Field(default=None, ge=1.0, le=16.0)
+    bathroom_max_minutes: float | None = Field(default=None, ge=5.0, le=180.0)
+    night_window_start_local: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+    night_window_end_local: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+    night_out_of_bed_max_minutes: float | None = Field(default=None, ge=5.0, le=180.0)
+    night_restlessness_threshold: int | None = Field(default=None, ge=2, le=20)
+    daily_digest_local: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
+    morning_deadline_enabled: bool | None = None
+    max_quiet_hours_enabled: bool | None = None
+    bathroom_dwell_enabled: bool | None = None
+    night_out_of_bed_enabled: bool | None = None
+    night_door_alert_enabled: bool | None = None
+    night_restlessness_enabled: bool | None = None
+    caregiver_schedule_alerts_enabled: bool | None = None
+    daily_digest_enabled: bool | None = None
+    incident_retention_days: int | None = Field(default=None, ge=7, le=90)
+
+
+class AskHearthGuardRequest(BaseModel):
+    question: str = Field(min_length=2, max_length=400)
 
 
 @dataclass
@@ -591,6 +617,10 @@ def create_app(
     digest_service = DailyDigestService(
         db=active_db,
         dispatcher=active_notifier,
+        clock=active_clock,
+    )
+    insights_service = HomeInsightsService(
+        db=active_db,
         clock=active_clock,
     )
     tenant_tokens = TenantTokenService(db=active_db, clock=active_clock)
@@ -1854,6 +1884,7 @@ def create_app(
                     "digest_id": r.digest_id,
                     "local_date": r.local_date,
                     "summary_text": r.summary_text,
+                    "narrative_text": json.loads(r.metrics_json).get("narrative"),
                     "metrics": json.loads(r.metrics_json),
                     "delivered_channels": json.loads(r.delivered_channels_json),
                     "sent_at_ms": r.sent_at_ms,
@@ -3453,14 +3484,103 @@ def create_app(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Unable to generate digest"
             )
         row = refreshed.row
+        metrics = json.loads(row.metrics_json)
         return {
             "digest_id": row.digest_id,
             "local_date": row.local_date,
             "summary_text": row.summary_text,
+            "narrative_text": metrics.get("narrative"),
+            "metrics": metrics,
             "sent_at_ms": row.sent_at_ms,
             "notified_at_ms": row.notified_at_ms,
             "newly_generated": refreshed.created,
         }
+
+    # --- Phase 5: Alert Preferences, Chronological Timeline, Ask HearthGuard & Trends ---
+
+    def _serialize_preferences(home: HomeRow) -> dict[str, Any]:
+        thresholds = DetectionThresholds.model_validate(json.loads(home.thresholds_json))
+        return {
+            "home_id": home.home_id,
+            "display_name": home.display_name,
+            "timezone": home.timezone,
+            "incident_retention_days": home.incident_retention_days,
+            "morning_deadline_local": thresholds.morning_deadline_local,
+            "max_quiet_hours": thresholds.max_quiet_hours,
+            "bathroom_max_minutes": thresholds.bathroom_max_minutes,
+            "night_window_start_local": thresholds.night_window_start_local,
+            "night_window_end_local": thresholds.night_window_end_local,
+            "night_out_of_bed_max_minutes": thresholds.night_out_of_bed_max_minutes,
+            "night_restlessness_threshold": thresholds.night_restlessness_threshold,
+            "daily_digest_local": thresholds.daily_digest_local,
+            "morning_deadline_enabled": thresholds.morning_deadline_enabled,
+            "max_quiet_hours_enabled": thresholds.max_quiet_hours_enabled,
+            "bathroom_dwell_enabled": thresholds.bathroom_dwell_enabled,
+            "night_out_of_bed_enabled": thresholds.night_out_of_bed_enabled,
+            "night_door_alert_enabled": thresholds.night_door_alert_enabled,
+            "night_restlessness_enabled": thresholds.night_restlessness_enabled,
+            "caregiver_schedule_alerts_enabled": thresholds.caregiver_schedule_alerts_enabled,
+            "daily_digest_enabled": thresholds.daily_digest_enabled,
+        }
+
+    @app.get("/v1/homes/{home_id}/preferences", dependencies=[Depends(require_home_read)])
+    async def get_home_preferences(home_id: str) -> dict[str, Any]:
+        await _ensure_schema()
+        async with active_db.session() as session:
+            home = await session.get(HomeRow, home_id)
+            if home is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Home not found")
+            return _serialize_preferences(home)
+
+    @app.put("/v1/homes/{home_id}/preferences", dependencies=[Depends(require_home_write)])
+    async def update_home_preferences(
+        home_id: str, body: HomePreferencesUpdateRequest
+    ) -> dict[str, Any]:
+        await _ensure_schema()
+        now_ms = active_clock.now_ms()
+        updates = body.model_dump(exclude_none=True)
+        retention_days = updates.pop("incident_retention_days", None)
+        async with active_db.session() as session, session.begin():
+            home = await session.get(HomeRow, home_id)
+            if home is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Home not found")
+            current = DetectionThresholds.model_validate(json.loads(home.thresholds_json))
+            merged = current.model_copy(update=updates)
+            home.thresholds_json = merged.model_dump_json()
+            if isinstance(retention_days, int):
+                home.incident_retention_days = retention_days
+            home.updated_at_ms = now_ms
+            return _serialize_preferences(home)
+
+    @app.get("/v1/homes/{home_id}/timeline", dependencies=[Depends(require_home_read)])
+    async def get_home_timeline(
+        home_id: str,
+        local_date: str | None = Query(default=None, alias="date", pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    ) -> dict[str, Any]:
+        await _ensure_schema()
+        result = await insights_service.get_timeline(home_id, local_date=local_date)
+        if result is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Home not found")
+        return result
+
+    @app.post("/v1/homes/{home_id}/ask", dependencies=[Depends(require_home_read)])
+    async def ask_hearthguard(home_id: str, body: AskHearthGuardRequest) -> dict[str, Any]:
+        await _ensure_schema()
+        result = await insights_service.answer_question(home_id, body.question)
+        if result is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Home not found")
+        return result
+
+    @app.get("/v1/homes/{home_id}/trends", dependencies=[Depends(require_home_read)])
+    async def get_home_trends(
+        home_id: str,
+        days: int = Query(default=56, ge=7, le=90),
+    ) -> dict[str, Any]:
+        await _ensure_schema()
+        result = await insights_service.get_trends(home_id, days=days)
+        if result is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Home not found")
+        return result
 
     # --- Live Staging Debug Pose Overlay UI (explicit opt-in via HEARTHGUARD_ENABLE_DEBUG_UI) ---
 

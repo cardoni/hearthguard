@@ -13,7 +13,7 @@ Evaluates:
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -31,6 +31,7 @@ from hearthguard_core.db.models import (
     HomeRow,
     HomeStateRow,
     RingAccountRow,
+    TelemetryEventRow,
 )
 from hearthguard_core.db.session import DatabaseManager
 from hearthguard_core.schemas import (
@@ -152,6 +153,10 @@ class RoutineRuleEngine:
         ts_ms = event.timestamp_ms
         visit_started = False
         visit_ended = False
+        night_door_triggered = False
+        night_door_room = event.room_name
+        night_door_local_time = ""
+        night_door_display_name = event.home_id
         tz_name = "America/Los_Angeles"
         short_visit_alert: list[ActivityAlertRow] = []
 
@@ -168,6 +173,7 @@ class RoutineRuleEngine:
                 session.add(home)
                 await session.flush()
             tz_name = home.timezone
+            night_door_display_name = home.display_name
             thresholds = DetectionThresholds.model_validate(json.loads(home.thresholds_json))
             st = await self._ensure_home_state(session, event.home_id, ts_ms)
             local_dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC).astimezone(ZoneInfo(tz_name))
@@ -218,6 +224,20 @@ class RoutineRuleEngine:
                     st.bathroom_entered_ms = ts_ms
                     st.bathroom_camera_id = event.camera_id
 
+                # Unexpected nighttime entry-door activity (e.g., 2:13 AM front door)
+                if (
+                    event.zone_type == ZoneType.ENTRY_DOOR
+                    and thresholds.night_door_alert_enabled
+                    and st.occupancy_state != HomeOccupancyState.AWAY.value
+                    and is_time_in_window(
+                        local_dt,
+                        thresholds.night_window_start_local,
+                        thresholds.night_window_end_local,
+                    )
+                ):
+                    night_door_triggered = True
+                    night_door_local_time = local_dt.strftime("%-I:%M %p")
+
                 # Nighttime bed exit / return tracking
                 if to_z == ZoneType.BED.value:
                     st.in_bed_currently = True
@@ -235,6 +255,26 @@ class RoutineRuleEngine:
                         st.bed_exited_night_ms = ts_ms
 
             st.updated_at_ms = ts_ms
+
+        if night_door_triggered:
+            al = await self._emit_deduped_alert(
+                home_id=event.home_id,
+                rule_type="night_entry_door",
+                dedupe_key=f"night_entry_door:{event.home_id}:{ts_ms // 1_800_000}",
+                severity="URGENT",
+                message=(
+                    f"Unexpected nighttime front-door activity at {night_door_display_name}: "
+                    f"entry doorway crossed near {night_door_room} at {night_door_local_time}."
+                ),
+                details={
+                    "room_name": night_door_room,
+                    "local_time": night_door_local_time,
+                },
+                bypass_quiet_hours=True,
+                now_ms=ts_ms,
+            )
+            if al is not None:
+                short_visit_alert.append(al)
 
         if visit_started:
             await self._visits.record_visit_started(
@@ -313,7 +353,7 @@ class RoutineRuleEngine:
             )
 
         # 1. Morning deadline rule (suppressed when AWAY)
-        if occupancy != HomeOccupancyState.AWAY.value:
+        if thresholds.morning_deadline_enabled and occupancy != HomeOccupancyState.AWAY.value:
             m_start_h, m_start_m = (
                 int(x) for x in thresholds.morning_window_start_local.split(":")
             )
@@ -353,8 +393,12 @@ class RoutineRuleEngine:
                     fired.append(al)
 
         # 2. Waking-hour max_quiet_hours rule (solo HOME_OCCUPIED only; suppressed when AWAY)
-        if occupancy == HomeOccupancyState.HOME_OCCUPIED.value and is_time_in_window(
-            local_dt, thresholds.waking_start_local, thresholds.waking_end_local
+        if (
+            thresholds.max_quiet_hours_enabled
+            and occupancy == HomeOccupancyState.HOME_OCCUPIED.value
+            and is_time_in_window(
+                local_dt, thresholds.waking_start_local, thresholds.waking_end_local
+            )
         ):
             ref_ms = last_act_ms if last_act_ms is not None else state_since_ms
             quiet_hours = (now_ms - ref_ms) / 3_600_000.0
@@ -377,7 +421,11 @@ class RoutineRuleEngine:
                     fired.append(al)
 
         # 3. Solo bathroom_door dwell alert (HOME_OCCUPIED only; suppressed during VISIT_ACTIVE & AWAY)
-        if occupancy == HomeOccupancyState.HOME_OCCUPIED.value and bath_entered_ms is not None:
+        if (
+            thresholds.bathroom_dwell_enabled
+            and occupancy == HomeOccupancyState.HOME_OCCUPIED.value
+            and bath_entered_ms is not None
+        ):
             dwell_min = (now_ms - bath_entered_ms) / 60_000.0
             if dwell_min >= thresholds.bathroom_max_minutes:
                 al = await self._emit_deduped_alert(
@@ -397,7 +445,11 @@ class RoutineRuleEngine:
                     fired.append(al)
 
         # 4. Nighttime out-of-bed duration alert (HOME_OCCUPIED only; URGENT, bypasses quiet hours)
-        if occupancy == HomeOccupancyState.HOME_OCCUPIED.value and bed_exited_ms is not None:
+        if (
+            thresholds.night_out_of_bed_enabled
+            and occupancy == HomeOccupancyState.HOME_OCCUPIED.value
+            and bed_exited_ms is not None
+        ):
             out_min = (now_ms - bed_exited_ms) / 60_000.0
             if out_min >= thresholds.night_out_of_bed_max_minutes:
                 al = await self._emit_deduped_alert(
@@ -410,6 +462,66 @@ class RoutineRuleEngine:
                         "and has not returned."
                     ),
                     details={"out_of_bed_minutes": round(out_min, 1)},
+                    bypass_quiet_hours=True,
+                    now_ms=now_ms,
+                )
+                if al is not None:
+                    fired.append(al)
+
+        # 4b. Unusual nighttime restlessness (repeated overnight trips >= threshold)
+        if (
+            thresholds.night_restlessness_enabled
+            and occupancy != HomeOccupancyState.AWAY.value
+            and is_time_in_window(
+                local_dt,
+                thresholds.night_window_start_local,
+                thresholds.night_window_end_local,
+            )
+        ):
+            sh, sm = (int(p) for p in thresholds.night_window_start_local.split(":"))
+            night_start_dt = local_dt.replace(hour=sh, minute=sm, second=0, microsecond=0)
+            if local_dt < night_start_dt:
+                night_start_dt -= timedelta(days=1)
+            night_start_ms = int(night_start_dt.timestamp() * 1000)
+            night_key = night_start_dt.strftime("%Y-%m-%d")
+
+            async with self._db.session() as session:
+                night_tel = list(
+                    (
+                        await session.execute(
+                            select(TelemetryEventRow)
+                            .where(
+                                TelemetryEventRow.home_id == home_id,
+                                TelemetryEventRow.timestamp_ms >= night_start_ms,
+                                TelemetryEventRow.timestamp_ms <= now_ms,
+                            )
+                            .order_by(TelemetryEventRow.timestamp_ms.asc())
+                        )
+                    ).scalars()
+                )
+            trip_count = 0
+            last_trip_ms: int | None = None
+            for ev_row in night_tel:
+                ev_payload = json.loads(ev_row.payload_json)
+                if int(ev_payload.get("active_person_count") or 0) > 0:
+                    if last_trip_ms is None or (ev_row.timestamp_ms - last_trip_ms) >= 600_000:
+                        trip_count += 1
+                    last_trip_ms = ev_row.timestamp_ms
+            if trip_count >= thresholds.night_restlessness_threshold:
+                al = await self._emit_deduped_alert(
+                    home_id=home_id,
+                    rule_type="night_restlessness",
+                    dedupe_key=f"night_restlessness:{home_id}:{night_key}",
+                    severity="WARNING",
+                    message=(
+                        f"Unusual nighttime activity at {display_name}: "
+                        f"{trip_count} separate trips noticed since {thresholds.night_window_start_local}."
+                    ),
+                    details={
+                        "trip_count": trip_count,
+                        "threshold": thresholds.night_restlessness_threshold,
+                        "night_key": night_key,
+                    },
                     bypass_quiet_hours=True,
                     now_ms=now_ms,
                 )
@@ -502,22 +614,23 @@ class RoutineRuleEngine:
                     fired.append(al)
 
         # 8. Caregiver visit schedule compliance (late / missed)
-        sched_alerts = await self._visits.evaluate_schedules(
-            home_id=home_id, timezone_name=tz_name, now_ms=now_ms
-        )
-        for cand in sched_alerts:
-            al = await self._emit_deduped_alert(
-                home_id=home_id,
-                rule_type=cand.rule_type,
-                dedupe_key=cand.dedupe_key,
-                severity="WARNING",
-                message=cand.message,
-                details=cand.details,
-                bypass_quiet_hours=False,
-                now_ms=now_ms,
+        if thresholds.caregiver_schedule_alerts_enabled:
+            sched_alerts = await self._visits.evaluate_schedules(
+                home_id=home_id, timezone_name=tz_name, now_ms=now_ms
             )
-            if al is not None:
-                fired.append(al)
+            for cand in sched_alerts:
+                al = await self._emit_deduped_alert(
+                    home_id=home_id,
+                    rule_type=cand.rule_type,
+                    dedupe_key=cand.dedupe_key,
+                    severity="WARNING",
+                    message=cand.message,
+                    details=cand.details,
+                    bypass_quiet_hours=False,
+                    now_ms=now_ms,
+                )
+                if al is not None:
+                    fired.append(al)
 
         return fired
 
