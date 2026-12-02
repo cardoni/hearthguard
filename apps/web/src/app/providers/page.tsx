@@ -4,7 +4,7 @@ import Link from "next/link";
 export const metadata: Metadata = {
   title: "For Providers & Care Agencies",
   description:
-    "Passive home routine, safety, and non-biometric mobility telemetry delivered via API for RPM/RTM platforms and home-care agencies.",
+    "Passive home routine, fall safety, and privacy-safe mobility insights delivered via API for RPM/RTM platforms and home-care agencies.",
 };
 
 const SAMPLE_JSON = `{
@@ -19,8 +19,8 @@ const SAMPLE_JSON = `{
     "near_miss_events": 0,
     "fall_incidents": 0
   },
-  "phase2_pose_mobility_preview": {
-    "gait_speed_proxy_m_s": 0.84,
+  "mobility_summary": {
+    "avg_walking_speed_mps": 0.84,
     "sit_to_stand_count": 11
   }
 }`;
@@ -31,16 +31,16 @@ export default function ProvidersPage() {
       <div className="page-header" style={{ marginBottom: "2rem" }}>
         <div>
           <span className="page-eyebrow">HearthGuard for RPM, RTM &amp; Home-Care Agencies</span>
-          <h1>Passive home safety &amp; routine intelligence, delivered by API.</h1>
+          <h1>Passive home safety &amp; mobility insights, delivered by API.</h1>
           <p className="page-subtitle" style={{ maxWidth: "64ch" }}>
-            Support aging-in-place programs with structured daily activity, overnight restlessness,
-            non-biometric caregiver visit verification, and fall safety &mdash; without requiring
-            patients to charge or wear a pendant.
+            Support aging-in-place programs with structured daily routines, overnight restlessness,
+            privacy-safe caregiver visit verification, and fall safety &mdash; without requiring
+            older adults to charge or wear a pendant.
           </p>
         </div>
         <div className="inline-actions">
-          <Link href="/dashboard" className="btn btn-primary btn-pill">
-            Preview Live App
+          <Link href="/agency" className="btn btn-primary btn-pill">
+            Open Fleet Portal
           </Link>
           <Link href="/pricing" className="btn btn-secondary btn-pill">
             Compare Plans
@@ -51,55 +51,57 @@ export default function ProvidersPage() {
       <div className="three-col-grid" style={{ marginBottom: "1.75rem" }}>
         <div className="card">
           <span className="page-eyebrow">01 &bull; Safety &amp; Falls</span>
-          <h2 style={{ marginTop: 0 }}>Long-Lie &amp; Near-Miss Capture</h2>
+          <h2 style={{ marginTop: 0 }}>Fall &amp; Unassisted Floor Safety</h2>
           <p className="muted" style={{ marginBottom: 0 }}>
-            Two-tier floor persistence, blind-spot disappearance tracking, and near-miss logging
-            built on permissive Apache-2.0 COCO pose models (zero AGPL licensing risk).
+            Continuous room checks catch sudden falls, extended time on the floor, and near-misses
+            &mdash; paired with instant face-blurred frame replay for fast triage.
           </p>
         </div>
         <div className="card">
-          <span className="page-eyebrow">02 &bull; Routine &amp; Night</span>
-          <h2 style={{ marginTop: 0 }}>Multi-Week Trend Rollups</h2>
+          <span className="page-eyebrow">02 &bull; Routine &amp; Mobility</span>
+          <h2 style={{ marginTop: 0 }}>Multi-Week Mobility &amp; Trend Rollups</h2>
           <p className="muted" style={{ marginBottom: 0 }}>
-            Track morning start drift, overnight wake-up counts, daytime movement changes, and
-            8-week Doctor&apos;s-Visit Summaries directly inside your care coordination workflow.
+            Track walking pace (m/s), chair-rise counts, morning start drift, overnight wake-ups,
+            and printable 8-week Doctor&apos;s-Visit Summaries inside your care workflow.
           </p>
         </div>
         <div className="card">
           <span className="page-eyebrow">03 &bull; Care Operations</span>
           <h2 style={{ marginTop: 0 }}>BIPA-Safe Visit Verification</h2>
           <p className="muted" style={{ marginBottom: 0 }}>
-            Verify scheduled aide arrival, departure, and duration via strictly anonymous doorway
-            &amp; occupancy counts &mdash; zero facial recognition, zero audio recording.
+            Verify scheduled aide arrival, departure, and duration via anonymous room and doorway
+            counts &mdash; zero facial recognition, zero audio recording.
           </p>
         </div>
       </div>
 
       <div className="two-col-layout">
         <div className="card">
-          <span className="page-eyebrow">ADR-005 Vendor-Agnostic Architecture</span>
-          <h2 style={{ marginTop: 0 }}>Your camera ecosystem. Our clean JSON boundary.</h2>
+          <span className="page-eyebrow">Open Camera Platform</span>
+          <h2 style={{ marginTop: 0 }}>Your camera ecosystem. One clean JSON API.</h2>
           <p className="muted">
-            HearthGuard decouples camera ingestion from vision inference and telemetry delivery.
-            Deploy on Ring cameras already in patient homes, LAN RTSP/ONVIF cameras, or future
-            pre-provisioned local edge appliances.
+            HearthGuard works across the cameras already installed in client homes &mdash; Ring
+            cameras, standard LAN RTSP/ONVIF cameras, or local edge bridges &mdash; delivering one
+            consistent data stream to your care platform.
           </p>
           <ul className="clean-list" style={{ fontSize: "0.94rem" }}>
             <li>
-              <strong>Multi-tenant org isolation:</strong> Scoped tokens per organization and home
+              <strong>Multi-home isolation:</strong> Scoped organization and home tokens with full
+              audit logging
             </li>
             <li>
-              <strong>Sub-$3/home/month COGS profile:</strong> CPU ONNX inference without GPU lock-in
+              <strong>Predictable unit economics:</strong> Lightweight CPU vision built to scale
+              profitably across thousands of residences
             </li>
             <li>
-              <strong>Phase 2 Pose Mobility API:</strong> Ground-plane walking speed proxy,
-              sit-to-stand counts, and stability drift computed from 17-point COCO skeletons
+              <strong>Passive Mobility API:</strong> Walking speed (m/s), cadence, sit-to-stand
+              counts, and balance-support cues via <code>GET /v1/rpm/homes/&#123;id&#125;/mobility</code>
             </li>
           </ul>
         </div>
 
         <div className="card">
-          <span className="page-eyebrow">Structured Telemetry Preview</span>
+          <span className="page-eyebrow">API Response Preview</span>
           <h2 style={{ marginTop: 0 }}>Example Daily Wellness Payload</h2>
           <pre
             style={{

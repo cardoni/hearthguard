@@ -773,7 +773,7 @@ export function FamilyDashboardClient() {
               </Link>
             </div>
             <p className="small-dim" style={{ marginTop: 0 }}>
-              Strictly non-biometric doorway &amp; occupancy counts &mdash; zero facial recognition.
+              Private arrival &amp; departure check-ins &mdash; no facial recognition, ever.
             </p>
             {visits.length === 0 ? (
               <p className="muted" style={{ margin: 0 }}>

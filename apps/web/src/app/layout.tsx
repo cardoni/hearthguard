@@ -34,7 +34,7 @@ export const metadata: Metadata = {
     template: "%s · HearthGuard",
   },
   description:
-    "Video-only fall & long-lie detection, night awareness, daily summaries, and Ask HearthGuard for Ring cameras. Zero audio, zero facial recognition, flat whole-home pricing.",
+    "Video-only fall detection, night awareness, daily summaries, and Ask HearthGuard on the Ring cameras already at home. No audio, no facial recognition, one flat whole-home price.",
   manifest: "/manifest.json",
   appleWebApp: {
     capable: true,
@@ -46,13 +46,13 @@ export const metadata: Metadata = {
     siteName: "HearthGuard",
     title: "HearthGuard — Calm Fall Detection & Daily Reassurance",
     description:
-      "Video-only fall & long-lie detection, daily reassurance, and multi-week routine trends on the Ring cameras already at home. Zero audio, zero biometrics.",
+      "Know if a parent falls and can't get up, read one warm daily summary, and spot gradual routine shifts — using the cameras already at home, with zero audio and no facial recognition.",
     images: [
       {
         url: "/og-image.png",
         width: 1200,
         height: 630,
-        alt: "HearthGuard — Video-only senior safety monitoring",
+        alt: "HearthGuard — Video-only senior safety and family reassurance",
       },
     ],
   },
@@ -60,7 +60,7 @@ export const metadata: Metadata = {
     card: "summary_large_image",
     title: "HearthGuard — Calm Fall Detection & Daily Reassurance",
     description:
-      "Video-only fall & long-lie detection, daily reassurance, and Ask HearthGuard. Zero audio, faces blurred first, zero facial recognition.",
+      "Fall detection that keeps checking if they can't get up, instant blurred replay, daily reassurance, and Ask HearthGuard. Zero audio, no facial recognition.",
     images: ["/og-image.png"],
   },
 };

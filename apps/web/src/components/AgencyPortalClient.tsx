@@ -90,7 +90,7 @@ export function AgencyPortalClient() {
   return (
     <AuthenticatedPageGate
       pageTitle="Care Agency & Clinical Fleet Portal"
-      pageDescription="Multi-home safety status, passive pose gait & mobility trends, and RPM/RTM API exports across every monitored residence."
+      pageDescription="Multi-home safety status, passive walking pace & mobility trends, and RPM/RTM API exports across every monitored residence."
     >
       <section aria-labelledby="agency-heading">
         <div className="page-header">
@@ -100,8 +100,9 @@ export function AgencyPortalClient() {
             </span>
             <h1 id="agency-heading">Care Agency &amp; RPM Fleet Portal</h1>
             <p className="page-subtitle">
-              Passive pose mobility intelligence across all residences &mdash; strictly video-only,
-              zero biometrics, and general-wellness positioned (never auto-calls 911).
+              Passive walking pace and mobility intelligence across all residences &mdash; strictly
+              video-only, no facial recognition, and general-wellness monitoring (never auto-calls
+              911).
             </p>
           </div>
           <div className="inline-actions">
@@ -156,7 +157,7 @@ export function AgencyPortalClient() {
             <div className="pipeline-step-title tabular-nums">
               {fleetAvgGait !== null ? `${fleetAvgGait.toFixed(2)} m/s` : "Calibrating"}
             </div>
-            <div className="small-dim">Passive CPU RTMPose ({days}d)</div>
+            <div className="small-dim">Passive camera mobility ({days}d)</div>
           </div>
         </div>
 

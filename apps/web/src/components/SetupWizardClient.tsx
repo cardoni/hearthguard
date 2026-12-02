@@ -143,7 +143,7 @@ export function SetupWizardClient() {
       );
       setContactName("");
       setContactPhone("");
-      setNotice("Added family alert contact to your escalation ladder.");
+      setNotice("Added contact to your family call list.");
       await loadState();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Unable to add contact.");
@@ -154,7 +154,7 @@ export function SetupWizardClient() {
 
   async function handleRecordConsent() {
     if (!activeHomeId || !accessToken || !consentBy.trim()) {
-      setError("Enter your name or initials to record resident informed consent.");
+      setError("Enter your name or initials to record household informed consent.");
       return;
     }
     setBusy("consent");
@@ -170,7 +170,7 @@ export function SetupWizardClient() {
         accessToken
       );
       setConsentBy("");
-      setNotice("Recorded resident informed consent (video-only, zero audio, zero biometrics).");
+      setNotice("Recorded household informed consent (video-only, no audio, no facial recognition).");
       await loadState();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Unable to record consent.");
@@ -186,11 +186,11 @@ export function SetupWizardClient() {
     try {
       await runHomeSimulation(activeHomeId, { scenario: "fall_drill" }, accessToken);
       setNotice(
-        "Test Fall Drill completed! Open Safety Alerts to replay the captured face-blurred frames and verify family response."
+        "Practice Alert completed! Open Safety Alerts to replay the face-blurred frames and see how family response works."
       );
       await refreshSession();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Unable to run drill.");
+      setError(err instanceof Error ? err.message : "Unable to run practice alert.");
     } finally {
       setBusy(null);
     }
@@ -204,7 +204,7 @@ export function SetupWizardClient() {
   return (
     <AuthenticatedPageGate
       pageTitle="Guided Home Setup"
-      pageDescription="Connect Ring or LAN RTSP / Edge cameras, mark room furniture & doorways, and configure your family alert ladder in 3 simple steps."
+      pageDescription="Connect Ring or home RTSP cameras, mark beds and couches, and set up your family call list in 3 simple steps."
     >
       <section aria-labelledby="setup-heading">
         <div className="page-header">
@@ -212,8 +212,8 @@ export function SetupWizardClient() {
             <span className="page-eyebrow">5-Minute Setup Wizard</span>
             <h1 id="setup-heading">Set Up {activeHome?.display_name ?? "Your Home"}</h1>
             <p className="page-subtitle">
-              Works with Ring cameras, standard LAN RTSP / ONVIF cameras, and local edge bridges
-              &mdash; always strictly video-only with zero audio capture.
+              Works with Ring cameras, standard home RTSP cameras, and local edge bridges &mdash;
+              always strictly video-only with zero audio capture.
             </p>
           </div>
           <Link href="/dashboard" className="btn btn-secondary btn-sm btn-pill">
@@ -237,7 +237,7 @@ export function SetupWizardClient() {
           >
             <div className="pipeline-step-num">Step 1 {hasCameras ? "✓" : ""}</div>
             <div className="pipeline-step-title">Connect Cameras ({cameras.length})</div>
-            <div className="small-dim">Ring OAuth or LAN RTSP / Edge</div>
+            <div className="small-dim">Ring or standard home camera</div>
           </button>
 
           <button
@@ -272,8 +272,8 @@ export function SetupWizardClient() {
             <div className="pipeline-step-num">
               Step 3 {hasContacts && hasConsent ? "✓" : ""}
             </div>
-            <div className="pipeline-step-title">Family Ladder &amp; Test</div>
-            <div className="small-dim">Contacts, consent &amp; safe drill</div>
+            <div className="pipeline-step-title">Family Call List &amp; Test</div>
+            <div className="small-dim">Contacts, consent &amp; practice alert</div>
           </button>
         </div>
 
@@ -332,9 +332,9 @@ export function SetupWizardClient() {
 
             <div className="card">
               <span className="status-badge" style={{ marginBottom: "0.5rem" }}>
-                Option B &bull; Zero Vendor Lock-In (ADR-005)
+                Option B &bull; No Camera Lock-In
               </span>
-              <h2 style={{ marginTop: 0 }}>Register LAN RTSP / Local Edge Camera</h2>
+              <h2 style={{ marginTop: 0 }}>Register a Home RTSP or Local Edge Camera</h2>
               <p className="muted">
                 Using Reolink, UniFi, Tapo, or a local HearthGuard Edge Bridge? Register any
                 standard video-only camera directly into your whole-home plan.
@@ -467,10 +467,10 @@ export function SetupWizardClient() {
         {step === 3 && (
           <div className="two-col-layout">
             <div className="card">
-              <h2 style={{ marginTop: 0 }}>Family Alert Ladder ({contacts.length})</h2>
+              <h2 style={{ marginTop: 0 }}>Family Call List ({contacts.length})</h2>
               <p className="muted" style={{ marginTop: 0 }}>
-                Urgent alerts escalate sequentially (Push/SMS &rarr; Voice Call with Press-1
-                confirmation &rarr; Backup Contact) until someone answers.
+                Urgent alerts text and call your family in order — just press 1 on the phone to let
+                everyone else know you&rsquo;ve got it.
               </p>
               {canWrite && (
                 <form onSubmit={handleQuickContact} style={{ marginBottom: "1rem" }}>
@@ -505,7 +505,7 @@ export function SetupWizardClient() {
                       className="btn btn-primary btn-sm btn-pill"
                       disabled={busy !== null}
                     >
-                      {busy === "add-contact" ? "Saving..." : "Add to Escalation Ladder"}
+                      {busy === "add-contact" ? "Saving..." : "Add to Family Call List"}
                     </button>
                   </div>
                 </form>
@@ -523,16 +523,16 @@ export function SetupWizardClient() {
             </div>
 
             <div className="card">
-              <h2 style={{ marginTop: 0 }}>Informed Consent &amp; Safety Drill</h2>
+              <h2 style={{ marginTop: 0 }}>Informed Consent &amp; Practice Alert</h2>
               <p className="muted" style={{ marginTop: 0 }}>
-                Record household informed consent (strictly video-only, zero audio, zero facial
-                recognition) and run a safe test drill to see alert frame playback in action.
+                Record household consent (video-only, zero audio, no facial recognition) and run a
+                safe practice alert to try the blurred frame replay.
               </p>
 
               {hasConsent ? (
                 <div className="banner banner-ok">
-                  Resident informed consent is on file.{" "}
-                  <Link href="/legal">View Consent Ledger</Link>
+                  Household informed consent is on file.{" "}
+                  <Link href="/legal">View Consent Record</Link>
                 </div>
               ) : (
                 canWrite && (
@@ -570,7 +570,7 @@ export function SetupWizardClient() {
                     onClick={handleTestFallDrill}
                     disabled={busy !== null}
                   >
-                    {busy === "drill" ? "Running Fall Drill..." : "Run Safe Fall Alert Drill"}
+                    {busy === "drill" ? "Running Practice Alert..." : "Run Safe Practice Alert"}
                   </button>
                   <Link href="/dashboard" className="btn btn-primary btn-pill">
                     Finish &amp; Open Today &rarr;

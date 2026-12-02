@@ -117,8 +117,8 @@ export function IncidentAckClient({ token }: Props) {
           </p>
           {!isOpen && incident.acked_by && (
             <p style={{ marginTop: "0.6rem", marginBottom: 0 }}>
-              Acknowledged by <strong>{incident.acked_by}</strong>. Escalation to other contacts has
-              stopped.
+              Handled by <strong>{incident.acked_by}</strong>. Calls and texts to other family
+              members have stopped.
             </p>
           )}
         </div>
@@ -180,9 +180,9 @@ export function IncidentAckClient({ token }: Props) {
         </div>
 
         <div className="card">
-          <h2 style={{ marginTop: 0 }}>3. Stop Escalation ({incident.viewer_contact_name})</h2>
+          <h2 style={{ marginTop: 0 }}>3. Confirm Response ({incident.viewer_contact_name})</h2>
           <p className="muted" style={{ marginTop: 0 }}>
-            Tapping a button below stops phone calls and texts to the rest of the family ladder.
+            Tapping a button below stops phone calls and texts to the rest of your family call list.
           </p>
           <div className="actions-grid">
             <button
@@ -191,7 +191,7 @@ export function IncidentAckClient({ token }: Props) {
               disabled={!isOpen || submitting !== null}
               onClick={() => handleAck("i_have_got_it")}
             >
-              {submitting === "i_have_got_it" ? "Saving..." : "I've Got It — Stop Escalation"}
+              {submitting === "i_have_got_it" ? "Saving..." : "I've Got It — Stop Calling Others"}
             </button>
             <button
               type="button"

@@ -116,7 +116,7 @@ export function IncidentsManagerClient() {
   return (
     <AuthenticatedPageGate
       pageTitle="Safety Alerts & Response"
-      pageDescription="Replay face-blurred detection frames, stop escalation once handled, and inspect the privacy audit log."
+      pageDescription="Replay face-blurred detection frames, let the rest of your family know you've got it, and view access history."
     >
       <section aria-labelledby="inc-page-heading">
         <div className="page-header">
@@ -124,8 +124,8 @@ export function IncidentsManagerClient() {
             <span className="page-eyebrow">Family Response</span>
             <h1 id="inc-page-heading">Safety Alerts</h1>
             <p className="page-subtitle">
-              <strong>{activeHome?.display_name}</strong> &bull; General-wellness alerts reach your
-              family ladder and never call 911 automatically.
+              <strong>{activeHome?.display_name}</strong> &bull; Alerts reach your family call list
+              in order and never call 911 automatically.
             </p>
           </div>
           <button
@@ -152,9 +152,10 @@ export function IncidentsManagerClient() {
             </span>
             <h2 style={{ marginTop: 0 }}>No safety alerts recorded</h2>
             <p className="muted" style={{ marginBottom: "1rem", maxWidth: "58ch" }}>
-              Zero fall or long-lie alerts have been triggered for this home. You can practice the
-              full alert-and-response flow safely anytime using the{" "}
-              <Link href="/ingestion">Synthetic Fall Drill in System Diagnostics</Link>.
+              No falls or floor safety alerts have been triggered for this home. You can try the
+              full alert replay and response flow anytime using a{" "}
+              <Link href="/setup">Practice Alert in Setup</Link> or{" "}
+              <Link href="/ingestion">System Diagnostics</Link>.
             </p>
           </div>
         ) : (
@@ -261,7 +262,7 @@ export function IncidentsManagerClient() {
                       >
                         {submitting === "i_have_got_it"
                           ? "Recording..."
-                          : "I've Got It — Stop Escalation"}
+                          : "I've Got It — Stop Calling Others"}
                       </button>
                       <div className="actions-grid two-col" style={{ marginTop: 0 }}>
                         <button

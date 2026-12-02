@@ -408,7 +408,9 @@ export function TrendsClient() {
             <div className="card no-print" style={{ marginBottom: "1.35rem" }}>
               <div className="card-header-row">
                 <div>
-                  <span className="page-eyebrow">Passive Pose Mobility (CPU &bull; Zero Biometrics)</span>
+                  <span className="page-eyebrow">
+                    Gentle Mobility Trends (No Wearables &bull; No Facial Recognition)
+                  </span>
                   <h2 style={{ margin: 0 }}>Walking Pace, Chair Rises &amp; Balance Support</h2>
                 </div>
                 {mob?.avg_gait_speed_m_s !== null && mob?.avg_gait_speed_m_s !== undefined && (
@@ -429,7 +431,7 @@ export function TrendsClient() {
                     baseline={mob?.baseline_gait_speed_m_s}
                   />
                   <div className="small-dim" style={{ marginTop: "0.35rem" }}>
-                    Solid line: daily walking pace proxy (m/s) &bull; Dashed line: prior baseline
+                    Solid line: daily walking pace (m/s) &bull; Dashed line: prior baseline
                   </div>
                 </div>
                 <div className="metric-grid" style={{ marginTop: 0 }}>

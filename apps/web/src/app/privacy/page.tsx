@@ -15,8 +15,8 @@ export default function PrivacyShowcasePage() {
           <span className="page-eyebrow">Dignity &amp; Privacy First</span>
           <h1>Keep the home feeling like home.</h1>
           <p className="page-subtitle" style={{ maxWidth: "60ch" }}>
-            Privacy isn&apos;t a toggle hidden in settings. HearthGuard enforces video-only capture,
-            in-memory face blurring, and zero biometrics at the architectural level.
+            Privacy isn&apos;t a toggle buried in settings. HearthGuard enforces video-only capture,
+            automatic face blurring, and zero facial recognition from the ground up.
           </p>
         </div>
         <Link href="/legal" className="btn btn-primary btn-pill">
@@ -32,25 +32,24 @@ export default function PrivacyShowcasePage() {
         />
         <div className="hero-float-card">
           <div>
-            <strong>Raw frames are never stored unblurred</strong>
+            <strong>Alert photos are never saved unblurred</strong>
             <div style={{ fontSize: "0.85rem", color: "#57534e" }}>
-              Audio rejected &bull; Faces blurred in memory &bull; Anonymous 17-point body pose only
+              No audio &bull; Faces blurred automatically &bull; Movement only, never identity
             </div>
           </div>
-          <span className="status-badge status-ok">Zero Biometrics</span>
+          <span className="status-badge status-ok">No Facial Recognition</span>
         </div>
       </div>
 
       <div className="two-col-layout">
         <div className="card">
           <span className="status-badge status-ok" style={{ marginBottom: "0.65rem" }}>
-            CA Penal Code &sect;632
+            CA Penal Code &sect;632 Compliant
           </span>
-          <h2 style={{ margin: "0 0 0.5rem" }}>Strictly Video-Only (Zero Audio)</h2>
+          <h2 style={{ margin: "0 0 0.5rem" }}>Strictly Video-Only (No Audio, Ever)</h2>
           <p className="muted" style={{ margin: 0 }}>
-            HearthGuard never requests microphone permissions, rejects audio tracks at the media
-            demuxer (<code>allowed_media_types=&quot;video&quot;</code>), and rejects any WebRTC
-            SDP containing <code>m=audio</code>. Private conversations stay completely private.
+            HearthGuard never asks for microphone access and blocks audio streams before video even
+            reaches our servers. Private conversations at home stay completely private.
           </p>
         </div>
 
@@ -58,23 +57,22 @@ export default function PrivacyShowcasePage() {
           <span className="status-badge status-ok" style={{ marginBottom: "0.65rem" }}>
             CCPA / CPRA / BIPA Safe
           </span>
-          <h2 style={{ margin: "0 0 0.5rem" }}>Zero Facial Recognition or Biometrics</h2>
+          <h2 style={{ margin: "0 0 0.5rem" }}>No Facial Recognition or Identity Profiles</h2>
           <p className="muted" style={{ margin: 0 }}>
-            Unlike elder-care apps that offer facial-recognition enrollment, HearthGuard never
-            creates, stores, or matches faceprints or voiceprints. Caregiver visit logs use purely
-            anonymous doorway &amp; occupancy counts.
+            Unlike elder-care apps that enroll faces, HearthGuard never creates, stores, or matches
+            faceprints or voiceprints. Caregiver check-ins rely only on anonymous room counts.
           </p>
         </div>
 
         <div className="card">
           <span className="status-badge status-brand" style={{ marginBottom: "0.65rem" }}>
-            In-Memory Redaction
+            Blurred Before Saving
           </span>
-          <h2 style={{ margin: "0 0 0.5rem" }}>Faces Blurred First &amp; Short Retention</h2>
+          <h2 style={{ margin: "0 0 0.5rem" }}>Faces Blurred First &amp; Automatic Deletion</h2>
           <p className="muted" style={{ margin: 0 }}>
-            When an urgent safety alert captures snapshots so family can verify what happened,
-            detected heads are blurred in memory before anything is written to disk. Stored incident
-            frames auto-expire after 30 days (configurable down to 7 days).
+            When an urgent safety alert captures a short replay so your family can see what
+            happened, faces are blurred in memory before anything is saved. Alert frames expire
+            automatically after 30 days (or as short as 7 days).
           </p>
         </div>
 
@@ -82,11 +80,11 @@ export default function PrivacyShowcasePage() {
           <span className="status-badge status-brand" style={{ marginBottom: "0.65rem" }}>
             Full Accountability
           </span>
-          <h2 style={{ margin: "0 0 0.5rem" }}>Consent Ledger &amp; Media Audit Trail</h2>
+          <h2 style={{ margin: "0 0 0.5rem" }}>Consent Record &amp; View History</h2>
           <p className="muted" style={{ margin: 0 }}>
-            Every household records informed resident consent and visiting caregiver notices in an
-            immutable ledger. Every single view of a face-blurred alert frame records who opened it,
-            when, and via which channel.
+            Every household records informed consent and caregiver notices in a permanent log. Every
+            single time someone opens a blurred alert replay, HearthGuard records who viewed it and
+            when.
           </p>
         </div>
       </div>

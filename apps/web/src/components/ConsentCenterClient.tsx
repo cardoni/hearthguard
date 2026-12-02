@@ -126,7 +126,8 @@ export function ConsentCenterClient() {
             <div className="pipeline-step-num">CCPA / CPRA / BIPA</div>
             <div className="pipeline-step-title">Zero Biometrics</div>
             <p className="small-dim" style={{ margin: 0 }}>
-              Anonymous 17-point body posture only. Zero facial recognition or caregiver scoring.
+              Anonymous body posture only. No facial recognition, no biometrics, and no caregiver
+              scoring.
             </p>
           </div>
           <div className="pipeline-step">

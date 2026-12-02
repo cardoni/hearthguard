@@ -6,28 +6,28 @@ const ASK_DEMOS = [
   {
     q: "Was there any activity last night?",
     a: "Ordinary night — 1 brief trip at 2:15 AM in the Hallway (4 minutes), then quiet until morning. Nothing needed to wake you.",
-    grounding: "Structured telemetry · Zero video egress",
+    grounding: "Answered privately from today's room timeline",
     moments: ["2:15 AM · Front Hallway · Brief movement", "2:19 AM · Quiet resumed"],
     tone: "ok" as const,
   },
   {
     q: "Was the caregiver here this morning?",
-    a: "Yes — a non-biometric visit was logged from 9:58 AM to 11:52 AM (114 min, on schedule) with 2 people present in shared rooms.",
-    grounding: "Non-biometric doorway & occupancy log",
+    a: "Yes — a visit was logged from 9:58 AM to 11:52 AM (114 min, on schedule) with 2 people present in shared rooms.",
+    grounding: "Private arrival & departure check-in",
     moments: ["9:58 AM · Caregiver arrived", "11:52 AM · Visit ended (114 min)"],
     tone: "ok" as const,
   },
   {
     q: "Has activity started this morning?",
-    a: "Yes — up for the day at 7:42 AM in the Kitchen and active in the Living Room at 9:15 AM. Right now, normal at-home monitoring is active.",
-    grounding: "Structured telemetry · Zero video egress",
+    a: "Yes — up for the day at 7:42 AM in the Kitchen and active in the Living Room at 9:15 AM. Everything looks normal at home.",
+    grounding: "Answered privately from today's room timeline",
     moments: ["7:42 AM · Up for the day (Kitchen)", "9:15 AM · Active in Living Room"],
     tone: "ok" as const,
   },
   {
     q: "Did they nap in the bedroom?",
     a: "I can't tell — there isn't a camera in the bedroom, and HearthGuard never guesses about private rooms it cannot see.",
-    grounding: "Honest blind-spot transparency",
+    grounding: "Honest about rooms without cameras",
     moments: ["Covered rooms: Living Room, Kitchen, Front Hallway"],
     tone: "warn" as const,
   },
@@ -94,7 +94,7 @@ export function MotionVsStoryComparison() {
             </div>
             <p className="small-dim" style={{ marginTop: "0.85rem", marginBottom: 0 }}>
               Every alert looks identical. Families mute notifications within a week — and miss the
-              one afternoon someone stays on the floor after the clip ends.
+              one afternoon someone falls and can&apos;t get back up.
             </p>
           </div>
         )}
@@ -114,8 +114,8 @@ export function MotionVsStoryComparison() {
                 </span>
               </div>
               <p style={{ margin: "0.35rem 0 0", fontSize: "0.92rem" }}>
-                Person remained on the floor for 18 seconds in open floor area. Face-blurred frame
-                ready to review — escalating through family contact ladder until acknowledged.
+                Person stayed on the floor for 18 seconds. Instant face-blurred replay ready to
+                watch — calling your family in order until someone responds.
               </p>
             </div>
 
@@ -149,8 +149,8 @@ export function AskDemoShowcase() {
         Don&apos;t sit with the worry. Ask what happened.
       </h3>
       <p className="muted" style={{ marginTop: 0 }}>
-        Tap a question below to see how Ask HearthGuard answers directly from private structured
-        room activity — with zero video sent to third-party chatbots.
+        Tap a question below to see how Ask HearthGuard answers privately from today&apos;s room
+        activity — without sending video to third-party chatbots.
       </p>
 
       <div className="prompt-chips" style={{ marginBottom: "1.1rem" }}>
