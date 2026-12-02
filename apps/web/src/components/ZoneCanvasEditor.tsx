@@ -345,10 +345,11 @@ export function ZoneCanvasEditor() {
       <section aria-labelledby="zones-heading">
         <div className="page-header">
           <div>
-            <h1 id="zones-heading">Camera Zone Editor (Perspective-Safe Setup)</h1>
+            <span className="page-eyebrow">Room Setup</span>
+            <h1 id="zones-heading">Rooms &amp; Safety Zones</h1>
             <p className="page-subtitle">
-              Home: <strong>{activeHome?.display_name}</strong> &bull; Doorways are tested strictly
-              against ankle/ground-contact points (never hips)
+              Home: <strong>{activeHome?.display_name}</strong> &bull; Draw beds, sofas, and
+              doorways so HearthGuard knows where resting is normal and when to check in.
             </p>
           </div>
           {canWrite && cameraId !== "__custom__" && effectiveCameraId && (
@@ -357,7 +358,7 @@ export function ZoneCanvasEditor() {
                 <button
                   type="button"
                   id="zones-live-whep-btn"
-                  className="btn btn-primary btn-sm"
+                  className="btn btn-primary btn-sm btn-pill"
                   onClick={() => setShowLiveStream((v) => !v)}
                 >
                   {showLiveStream ? "Close Live Stream" : "Live Stream (WebRTC)"}
@@ -366,11 +367,11 @@ export function ZoneCanvasEditor() {
               <button
                 type="button"
                 id="zones-probe-snapshot-btn"
-                className="btn btn-secondary btn-sm"
+                className="btn btn-secondary btn-sm btn-pill"
                 onClick={handleProbeSnapshot}
                 disabled={probing}
               >
-                {probing ? "Capturing..." : "Capture Cloud Snapshot"}
+                {probing ? "Capturing..." : "Capture Room Snapshot"}
               </button>
             </div>
           )}
@@ -408,7 +409,7 @@ export function ZoneCanvasEditor() {
               >
                 {cameras.map((c) => (
                   <option key={c.camera_id} value={c.camera_id}>
-                    {c.room_name} ({c.camera_id}) — {c.zones.length} zone(s)
+                    {c.room_name} — {c.zones.length} zone{c.zones.length === 1 ? "" : "s"}
                   </option>
                 ))}
                 <option value="__custom__">+ Register New / Manual Camera ID...</option>
@@ -473,8 +474,8 @@ export function ZoneCanvasEditor() {
             style={{
               width: "100%",
               height: "auto",
-              borderRadius: 10,
-              border: "2px solid #2e405e",
+              borderRadius: 14,
+              border: "2px solid var(--border-strong)",
               cursor: "crosshair",
               display: "block",
             }}
@@ -482,10 +483,10 @@ export function ZoneCanvasEditor() {
 
           <fieldset
             style={{
-              border: "1px solid #2e405e",
-              borderRadius: 10,
-              padding: "0.75rem",
-              marginTop: "0.75rem",
+              border: "1px solid var(--border)",
+              borderRadius: 12,
+              padding: "0.9rem",
+              marginTop: "0.85rem",
             }}
           >
             <legend className="muted">Keyboard-Accessible Point Controls (WCAG 2.2 AA)</legend>
@@ -518,12 +519,16 @@ export function ZoneCanvasEditor() {
               </label>
             </div>
             <div className="actions-grid two-col">
-              <button type="button" className="btn btn-secondary btn-sm" onClick={addKeyboardPoint}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm btn-pill"
+                onClick={addKeyboardPoint}
+              >
                 Add Keyboard Point
               </button>
               <button
                 type="button"
-                className="btn btn-secondary btn-sm"
+                className="btn btn-secondary btn-sm btn-pill"
                 onClick={insertPresetRectangle}
               >
                 Insert Center Box Preset
@@ -531,13 +536,13 @@ export function ZoneCanvasEditor() {
             </div>
           </fieldset>
 
-          <div className="actions-grid two-col" style={{ marginTop: "0.75rem" }}>
-            <button type="button" className="btn btn-primary" onClick={finishPolygon}>
+          <div className="actions-grid two-col" style={{ marginTop: "0.85rem" }}>
+            <button type="button" className="btn btn-primary btn-pill" onClick={finishPolygon}>
               Complete Polygon ({draftPoints.length} pts)
             </button>
             <button
               type="button"
-              className="btn btn-secondary"
+              className="btn btn-secondary btn-pill"
               onClick={() => setDraftPoints((prev) => prev.slice(0, -1))}
               disabled={draftPoints.length === 0}
             >
@@ -553,7 +558,7 @@ export function ZoneCanvasEditor() {
               <button
                 type="button"
                 id="save-zones-btn"
-                className="btn btn-ok btn-sm"
+                className="btn btn-ok btn-sm btn-pill"
                 onClick={handleSaveAll}
                 disabled={saving}
               >
@@ -587,7 +592,7 @@ export function ZoneCanvasEditor() {
                   {canWrite && (
                     <button
                       type="button"
-                      className="btn btn-danger btn-sm"
+                      className="btn btn-secondary btn-sm btn-pill"
                       onClick={() =>
                         setZones((prev) => prev.filter((item) => item.zone_id !== z.zone_id))
                       }
@@ -601,7 +606,12 @@ export function ZoneCanvasEditor() {
           )}
 
           {statusMsg && (
-            <div className="banner banner-ok" role="status" aria-live="polite" style={{ marginTop: "0.85rem", marginBottom: 0 }}>
+            <div
+              className="banner banner-ok"
+              role="status"
+              aria-live="polite"
+              style={{ marginTop: "0.85rem", marginBottom: 0 }}
+            >
               {statusMsg}
             </div>
           )}

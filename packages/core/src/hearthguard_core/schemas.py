@@ -129,6 +129,8 @@ class TelemetryEventType(StrEnum):
     HOME_OCCUPANCY_CHANGED = "home_occupancy_changed"
     AWAY_CHECKIN_DUE = "away_checkin_due"
     BATHROOM_DWELL_ALERT = "bathroom_dwell_alert"
+    MOBILITY_SNAPSHOT = "mobility_snapshot"
+    HAZARD_DETECTED = "hazard_detected"
     HEARTBEAT = "heartbeat"
 
 

@@ -4,8 +4,8 @@
   "description": "Video-only senior fall & safety monitoring dashboard and incident response PWA",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0b1120",
-  "theme_color": "#0b1120",
+  "background_color": "#faf7f2",
+  "theme_color": "#c05120",
   "lang": "en-US",
   "categories": ["health", "lifestyle", "utilities"],
   "icons": [

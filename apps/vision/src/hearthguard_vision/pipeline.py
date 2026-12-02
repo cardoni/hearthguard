@@ -19,6 +19,7 @@ from hearthguard_vision.geometry import GroundPlaneCalibrator, ZoneAssessment, Z
 from hearthguard_vision.home_coordinator import HomeOccupancyCoordinator
 from hearthguard_vision.inference.base import DetectorPoseEngine, FrameInferenceResult
 from hearthguard_vision.inference.vlm import NoOpVlmVerifier, SecondOpinionVerifier
+from hearthguard_vision.mobility import PassiveMobilityAnalyzer
 from hearthguard_vision.state_machine import CameraStateMachine
 from hearthguard_vision.tracker import DtByteTracker, StaticFalsePositiveFilter
 
@@ -36,6 +37,7 @@ class CameraRuntime:
     static_filter: StaticFalsePositiveFilter
     feature_extractor: PostureFeatureExtractor
     state_machine: CameraStateMachine
+    mobility_analyzer: PassiveMobilityAnalyzer
 
 
 @dataclass(frozen=True)
@@ -80,6 +82,7 @@ class VisionPipeline:
         )
         feature_extractor = PostureFeatureExtractor(calibrator, cam_cfg.thresholds)
         state_machine = CameraStateMachine(cam_cfg, vlm_verifier=self._vlm)
+        mobility_analyzer = PassiveMobilityAnalyzer(cam_cfg, calibrator)
         runtime = CameraRuntime(
             config=cam_cfg,
             calibrator=calibrator,
@@ -88,9 +91,22 @@ class VisionPipeline:
             static_filter=static_filter,
             feature_extractor=feature_extractor,
             state_machine=state_machine,
+            mobility_analyzer=mobility_analyzer,
         )
         self.cameras[cam_cfg.camera_id] = runtime
         return runtime
+
+    def flush_mobility(self, timestamp_ms: int) -> list[TelemetryEvent]:
+        """Flush any accumulated passive mobility snapshots across all registered cameras."""
+        flushed: list[TelemetryEvent] = []
+        for rt in self.cameras.values():
+            ev = rt.mobility_analyzer.flush(
+                camera_state=rt.state_machine.state,
+                timestamp_ms=timestamp_ms,
+            )
+            if ev is not None:
+                flushed.append(ev)
+        return flushed
 
     def process_frame(
         self,
@@ -156,6 +172,15 @@ class VisionPipeline:
             from_watch_poll=from_watch_poll,
         )
 
+        # CPU-only passive mobility & stability metrics (zero extra model inference)
+        mobility_events = runtime.mobility_analyzer.step(
+            tracks=tracks,
+            features_by_track=features,
+            zones_by_track=zones,
+            camera_state=runtime.state_machine.state,
+            timestamp_ms=ts_ms,
+        )
+
         # Cross-camera handoff: if resident is active here, notify other cameras in WATCH
         if tracks:
             for other_id, other_rt in self.cameras.items():
@@ -177,7 +202,7 @@ class VisionPipeline:
             tracks=tracks,
             features=features,
             zones=zones,
-            events=[*cam_events, *home_events],
+            events=[*cam_events, *mobility_events, *home_events],
         )
 
 

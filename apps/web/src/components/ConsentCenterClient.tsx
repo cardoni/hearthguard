@@ -1,12 +1,15 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { AuthenticatedPageGate } from "@/components/AuthGateCard";
 import { useAuth } from "@/context/AuthContext";
 import {
   type ConsentRecordSummary,
   type ConsentType,
+  type HomeEntitlementSummary,
   fetchHomeConsents,
+  fetchHomeDashboard,
   recordHomeConsent,
 } from "@/lib/api";
 
@@ -23,11 +26,16 @@ const CONSENT_OPTIONS: { value: ConsentType; label: string }[] = [
   },
 ];
 
+function consentLabel(val: string): string {
+  return CONSENT_OPTIONS.find((o) => o.value === val)?.label ?? val;
+}
+
 export function ConsentCenterClient() {
   const { activeHomeId, activeHome, accessToken, principal } = useAuth();
   const [consentType, setConsentType] = useState<ConsentType>("resident_monitoring");
   const [acceptedBy, setAcceptedBy] = useState("");
   const [consents, setConsents] = useState<ConsentRecordSummary[]>([]);
+  const [entitlement, setEntitlement] = useState<HomeEntitlementSummary | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -37,8 +45,12 @@ export function ConsentCenterClient() {
   const loadConsents = useCallback(async () => {
     if (!activeHomeId || !accessToken) return;
     try {
-      const rows = await fetchHomeConsents(activeHomeId, accessToken);
+      const [rows, dash] = await Promise.all([
+        fetchHomeConsents(activeHomeId, accessToken),
+        fetchHomeDashboard(activeHomeId, accessToken).catch(() => null),
+      ]);
       setConsents(rows);
+      if (dash) setEntitlement(dash.entitlement);
       setError(null);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Unable to load consent ledger.");
@@ -51,7 +63,7 @@ export function ConsentCenterClient() {
 
   async function handleSubmit() {
     if (!activeHomeId || !accessToken || !acceptedBy.trim()) {
-      setError("Enter the role or name acknowledging consent before submitting.");
+      setError("Enter the role or initials acknowledging consent before submitting.");
       return;
     }
     setSubmitting(true);
@@ -68,7 +80,9 @@ export function ConsentCenterClient() {
         accessToken
       );
       setAcceptedBy("");
-      setStatusMsg(`Recorded '${consentType}' acknowledgement for ${activeHome?.display_name ?? activeHomeId}.`);
+      setStatusMsg(
+        `Recorded "${consentLabel(consentType)}" for ${activeHome?.display_name ?? activeHomeId}.`
+      );
       await loadConsents();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Failed to record consent.");
@@ -79,40 +93,70 @@ export function ConsentCenterClient() {
 
   return (
     <AuthenticatedPageGate
-      pageTitle="Privacy, General-Wellness Notice & Household Consent"
-      pageDescription="Review video-only privacy guardrails and manage immutable household consent records."
+      pageTitle="Privacy, Dignity & Consent Center"
+      pageDescription="Review video-only privacy guarantees, manage household consent records, and check your whole-home plan."
     >
       <section aria-labelledby="legal-heading">
         <div className="page-header">
           <div>
-            <h1 id="legal-heading">Privacy, General-Wellness Notice &amp; Household Consent</h1>
+            <span className="page-eyebrow">Privacy &amp; Dignity</span>
+            <h1 id="legal-heading">Privacy &amp; Household Consent</h1>
             <p className="page-subtitle">
               Home: <strong>{activeHome?.display_name}</strong>
             </p>
           </div>
+          <Link href="/care?tab=rules" className="btn btn-secondary btn-sm btn-pill">
+            Retention &amp; Alert Controls
+          </Link>
         </div>
 
-        <div className="card">
-          <h2 style={{ marginTop: 0 }}>Mandatory Legal &amp; Privacy Guardrails</h2>
-          <ul style={{ marginBottom: 0 }}>
-            <li>
-              <strong>Video-only (CA Penal Code &sect; 632):</strong> Zero microphone, audio, or
-              two-way talk permissions are ever requested or decoded.
-            </li>
-            <li>
-              <strong>Zero biometrics (CCPA/CPRA &amp; BIPA):</strong> Anonymous 17-point COCO body
-              pose only. Zero facial recognition, voiceprints, or caregiver performance scoring.
-            </li>
-            <li>
-              <strong>Face-blurred alerts &amp; 30-day TTL:</strong> Faces are blurred in memory
-              before incident stills are stored, and frames expire automatically after 30 days.
-            </li>
-            <li>
-              <strong>General-wellness only (Not 911):</strong> HearthGuard alerts designated family
-              contacts and never auto-dials 911.
-            </li>
-          </ul>
+        <div className="pipeline-flow">
+          <div className="pipeline-step">
+            <div className="pipeline-step-num">CA Penal Code &sect;632</div>
+            <div className="pipeline-step-title">Strictly Video-Only</div>
+            <p className="small-dim" style={{ margin: 0 }}>
+              Zero microphone, audio, or two-way talk streams are ever requested or decoded.
+            </p>
+          </div>
+          <div className="pipeline-step">
+            <div className="pipeline-step-num">CCPA / CPRA / BIPA</div>
+            <div className="pipeline-step-title">Zero Biometrics</div>
+            <p className="small-dim" style={{ margin: 0 }}>
+              Anonymous 17-point body posture only. Zero facial recognition or caregiver scoring.
+            </p>
+          </div>
+          <div className="pipeline-step">
+            <div className="pipeline-step-num">In-Memory Redaction</div>
+            <div className="pipeline-step-title">Faces Blurred First</div>
+            <p className="small-dim" style={{ margin: 0 }}>
+              Alert snapshots blur detected faces before persistence and expire automatically.
+            </p>
+          </div>
+          <div className="pipeline-step">
+            <div className="pipeline-step-num">General Wellness</div>
+            <div className="pipeline-step-title">Never Calls 911</div>
+            <p className="small-dim" style={{ margin: 0 }}>
+              Alerts designated family contacts only &mdash; always call 911 directly in an
+              emergency.
+            </p>
+          </div>
         </div>
+
+        {entitlement && (
+          <div className="card">
+            <div className="card-header-row" style={{ marginBottom: "0.35rem" }}>
+              <h2 style={{ margin: 0 }}>Whole-Home Plan</h2>
+              <span className={`status-badge ${entitlement.allowed ? "status-ok" : "status-warn"}`}>
+                {entitlement.entitlement_status}
+              </span>
+            </div>
+            <p className="muted" style={{ margin: 0 }}>
+              Plan: <strong>{entitlement.plan_tier}</strong> &bull; Up to{" "}
+              <strong>{entitlement.max_cameras} cameras</strong> included ($
+              {(entitlement.monthly_price_cents / 100).toFixed(2)}/mo flat per home)
+            </p>
+          </div>
+        )}
 
         {error && (
           <div className="banner banner-danger" role="alert">
@@ -125,12 +169,16 @@ export function ConsentCenterClient() {
           </div>
         )}
 
-        {canWrite && (
-          <div className="card">
-            <h2 style={{ marginTop: 0 }}>Record Household Consent or Caregiver Notice</h2>
-            <div className="actions-grid two-col" style={{ marginTop: 0 }}>
-              <label htmlFor="consent-type-select">
-                <span className="muted">Consent / Notice Type</span>
+        <div className="two-col-layout">
+          {canWrite && (
+            <div className="card">
+              <h2 style={{ marginTop: 0 }}>Record Household Consent or Caregiver Notice</h2>
+              <p className="small-dim" style={{ marginTop: 0 }}>
+                Every person living in or regularly caring for the home should know video-only
+                monitoring is active.
+              </p>
+              <label htmlFor="consent-type-select" style={{ display: "block", marginBottom: "0.75rem" }}>
+                <span className="muted">Consent or Notice Type</span>
                 <select
                   id="consent-type-select"
                   className="field-input"
@@ -144,7 +192,7 @@ export function ConsentCenterClient() {
                   ))}
                 </select>
               </label>
-              <label htmlFor="consent-accepted-by">
+              <label htmlFor="consent-accepted-by" style={{ display: "block" }}>
                 <span className="muted">Acknowledged By (Role or Initials)</span>
                 <input
                   id="consent-accepted-by"
@@ -152,47 +200,49 @@ export function ConsentCenterClient() {
                   className="field-input"
                   value={acceptedBy}
                   onChange={(e) => setAcceptedBy(e.target.value)}
-                  placeholder="e.g. Resident / POA"
+                  placeholder="e.g. Resident / Family POA"
                 />
               </label>
+              <div className="inline-actions" style={{ marginTop: "1rem" }}>
+                <button
+                  type="button"
+                  id="record-consent-btn"
+                  className="btn btn-primary btn-pill"
+                  onClick={handleSubmit}
+                  disabled={submitting}
+                >
+                  {submitting ? "Recording..." : "Record Immutable Acknowledgement"}
+                </button>
+              </div>
             </div>
-            <div className="actions-grid">
-              <button
-                type="button"
-                id="record-consent-btn"
-                className="btn btn-primary"
-                onClick={handleSubmit}
-                disabled={submitting}
-              >
-                {submitting ? "Recording..." : "Record Immutable Acknowledgement"}
-              </button>
-            </div>
-          </div>
-        )}
-
-        <div className="card">
-          <h2 style={{ marginTop: 0 }}>Recorded Consent Ledger ({consents.length})</h2>
-          {consents.length === 0 ? (
-            <p className="muted" style={{ margin: 0 }}>
-              No consent acknowledgements recorded for this home yet.
-            </p>
-          ) : (
-            <ul className="clean-list">
-              {consents.map((c) => (
-                <li key={c.consent_id}>
-                  <strong>{c.consent_type}</strong> (v{c.policy_version}) &mdash; Acknowledged by{" "}
-                  <strong>{c.accepted_by}</strong> on{" "}
-                  {new Date(c.accepted_at_ms).toLocaleString([], {
-                    year: "numeric",
-                    month: "short",
-                    day: "numeric",
-                    hour: "numeric",
-                    minute: "2-digit",
-                  })}
-                </li>
-              ))}
-            </ul>
           )}
+
+          <div className="card">
+            <h2 style={{ marginTop: 0 }}>Household Consent Ledger ({consents.length})</h2>
+            {consents.length === 0 ? (
+              <p className="muted" style={{ margin: 0 }}>
+                No consent acknowledgements recorded for this home yet.
+              </p>
+            ) : (
+              <ul className="clean-list">
+                {consents.map((c) => (
+                  <li key={c.consent_id}>
+                    <strong>{consentLabel(c.consent_type)}</strong>
+                    <div className="small-dim">
+                      v{c.policy_version} &bull; Acknowledged by <strong>{c.accepted_by}</strong> on{" "}
+                      {new Date(c.accepted_at_ms).toLocaleString([], {
+                        year: "numeric",
+                        month: "short",
+                        day: "numeric",
+                        hour: "numeric",
+                        minute: "2-digit",
+                      })}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
         </div>
       </section>
     </AuthenticatedPageGate>

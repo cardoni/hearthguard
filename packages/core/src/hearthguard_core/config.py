@@ -63,12 +63,29 @@ class DetectionThresholds(BaseModel):
     night_window_start_local: str = Field(default="22:00", pattern=r"^\d{2}:\d{2}$")
     night_window_end_local: str = Field(default="06:30", pattern=r"^\d{2}:\d{2}$")
     night_out_of_bed_max_minutes: float = Field(default=25.0, ge=5.0, le=180.0)
+    night_restlessness_threshold: int = Field(default=4, ge=2, le=20)
     device_offline_alert_minutes: float = Field(default=10.0, ge=2.0, le=120.0)
     webhook_silence_alert_hours: float = Field(default=24.0, ge=2.0, le=72.0)
     daily_digest_local: str = Field(default="20:00", pattern=r"^\d{2}:\d{2}$")
 
-    # Optional VLM second opinion (disabled by default until Partner Agreement verified)
+    # Per-category alert preferences ("Alerts that matter" — family-tunable)
+    morning_deadline_enabled: bool = True
+    max_quiet_hours_enabled: bool = True
+    bathroom_dwell_enabled: bool = True
+    night_out_of_bed_enabled: bool = True
+    night_door_alert_enabled: bool = True
+    night_restlessness_enabled: bool = True
+    caregiver_schedule_alerts_enabled: bool = True
+    daily_digest_enabled: bool = True
+
+    # Phase 2 passive pose mobility (CPU-only, zero video egress)
+    mobility_tracking_enabled: bool = True
+    mobility_reference_height_m: float = Field(default=1.65, ge=1.2, le=2.1)
+
+    # Optional VLM second opinion & scene hazards (disabled by default until Partner Agreement verified)
     vlm_enabled: bool = False
+    scene_hazards_enabled: bool = False
+    vlm_ask_enabled: bool = False
     vlm_monthly_cap_per_home: int = Field(default=30, ge=0, le=500)
 
 
