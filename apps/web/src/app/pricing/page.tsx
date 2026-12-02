@@ -38,11 +38,12 @@ export default function PricingPage() {
             </div>
             <ul className="clean-list" style={{ fontSize: "0.93rem" }}>
               <li>Up to <strong>8 cameras</strong> included (zero per-camera fee)</li>
-              <li>Live fall &amp; motionless long-lie detection</li>
-              <li>Unlimited family contacts &amp; SMS/voice escalation ladder</li>
+              <li>Fall detection — even if they stay down and can&apos;t reach a phone</li>
+              <li>Instant face-blurred alert replay for your whole family</li>
+              <li>Unlimited family contacts called in order until someone answers</li>
               <li>Ask HearthGuard, Overnight Story &amp; Daily Summary</li>
-              <li>8-Week Routine Trends &amp; printable Doctor&apos;s-Visit Summary</li>
-              <li>Non-biometric caregiver visit logs &amp; schedules</li>
+              <li>8-Week Routine &amp; Walking Pace Trends + Doctor&apos;s-Visit Summary</li>
+              <li>Private caregiver check-ins (no facial recognition)</li>
             </ul>
           </div>
           <div style={{ marginTop: "1.5rem" }}>
@@ -67,8 +68,8 @@ export default function PricingPage() {
             </div>
             <ul className="clean-list" style={{ fontSize: "0.93rem" }}>
               <li>Everything in Whole Home (up to 8 cameras)</li>
-              <li>Priority setup check-in for camera placement &amp; zones</li>
-              <li>Multi-family passkey sharing with granular roles</li>
+              <li>Guided setup check-in for camera placement &amp; room zones</li>
+              <li>Easy family sharing with view-only or admin permissions</li>
               <li>30-day unconditional refund guarantee</li>
             </ul>
           </div>
@@ -86,17 +87,17 @@ export default function PricingPage() {
             </span>
             <h2 style={{ margin: "0 0 0.4rem" }}>Care Organizations</h2>
             <p className="muted" style={{ marginTop: 0 }}>
-              Multi-home dashboard &amp; API access for home-care agencies and providers.
+              Multi-home fleet portal &amp; API access for home-care agencies and providers.
             </p>
             <div style={{ margin: "1.25rem 0" }}>
               <span className="price-figure">Custom</span>
               <span className="muted"> volume pricing</span>
             </div>
             <ul className="clean-list" style={{ fontSize: "0.93rem" }}>
-              <li>Multi-tenant organization isolation &amp; role-based access</li>
-              <li>Non-biometric visit verification across client homes</li>
-              <li>Structured mobility &amp; routine telemetry API (ADR-005)</li>
-              <li>Ring, LAN RTSP, or local edge hardware deployment options</li>
+              <li>Multi-home fleet dashboard with scoped organization access</li>
+              <li>Privacy-safe caregiver arrival &amp; visit verification across homes</li>
+              <li>Structured mobility &amp; daily routine API for care platforms</li>
+              <li>Works with Ring, standard LAN RTSP, or local edge bridges</li>
             </ul>
           </div>
           <div style={{ marginTop: "1.5rem" }}>
@@ -111,12 +112,12 @@ export default function PricingPage() {
 
       <div className="card" style={{ marginTop: "1.5rem" }}>
         <span className="page-eyebrow">Camera Requirements</span>
-        <h2 style={{ marginTop: 0 }}>Works with the Ring camera already in the room</h2>
+        <h2 style={{ marginTop: 0 }}>Works with the cameras already in the room</h2>
         <div className="three-col-grid">
           <div>
             <strong>1. Plug-in indoor camera</strong>
             <p className="small-dim" style={{ margin: "0.3rem 0 0" }}>
-              A mains-powered indoor camera (like Ring Indoor Cam 2K) in the primary living room or
+              A plug-in indoor camera (like Ring Indoor Cam 2K) in the primary living room or
               kitchen covers most daily routines reliably.
             </p>
           </div>
@@ -124,14 +125,14 @@ export default function PricingPage() {
             <strong>2. Optional hallway or doorbell</strong>
             <p className="small-dim" style={{ margin: "0.3rem 0 0" }}>
               Adding a hallway camera or doorbell unlocks overnight trip tracking, nighttime door
-              alerts, and non-biometric caregiver visit logs.
+              alerts, and private caregiver check-ins.
             </p>
           </div>
           <div>
-            <strong>3. No vendor lock-in</strong>
+            <strong>3. No camera lock-in</strong>
             <p className="small-dim" style={{ margin: "0.3rem 0 0" }}>
-              HearthGuard works with Ring today and is architected for LAN RTSP/ONVIF cameras and
-              local edge hardware next.
+              Connect Ring cameras in minutes, or register standard LAN RTSP cameras and local edge
+              bridges directly in the Setup Wizard.
             </p>
           </div>
         </div>

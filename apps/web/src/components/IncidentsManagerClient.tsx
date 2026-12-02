@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
+import { AlertFramePlayer } from "@/components/AlertFramePlayer";
 import { AuthenticatedPageGate } from "@/components/AuthGateCard";
 import { useAuth } from "@/context/AuthContext";
 import {
@@ -28,7 +29,6 @@ export function IncidentsManagerClient() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<IncidentAckView | null>(null);
   const [auditLog, setAuditLog] = useState<MediaAuditEntry[]>([]);
-  const [frameIndex, setFrameIndex] = useState(0);
   const [loadingList, setLoadingList] = useState(false);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [submitting, setSubmitting] = useState<AckAction | null>(null);
@@ -80,7 +80,6 @@ export function IncidentsManagerClient() {
         if (!active) return;
         setDetail(d);
         setAuditLog(audit);
-        setFrameIndex(Math.max(0, d.blurred_frames_b64.length - 1));
       })
       .catch((err: unknown) => {
         if (!active) return;
@@ -114,12 +113,10 @@ export function IncidentsManagerClient() {
     }
   }
 
-  const currentFrame = detail?.blurred_frames_b64[frameIndex];
-
   return (
     <AuthenticatedPageGate
       pageTitle="Safety Alerts & Response"
-      pageDescription="Review face-blurred snapshots, stop escalation once handled, and inspect the privacy audit log."
+      pageDescription="Replay face-blurred detection frames, let the rest of your family know you've got it, and view access history."
     >
       <section aria-labelledby="inc-page-heading">
         <div className="page-header">
@@ -127,8 +124,8 @@ export function IncidentsManagerClient() {
             <span className="page-eyebrow">Family Response</span>
             <h1 id="inc-page-heading">Safety Alerts</h1>
             <p className="page-subtitle">
-              <strong>{activeHome?.display_name}</strong> &bull; General-wellness alerts reach your
-              family ladder and never call 911 automatically.
+              <strong>{activeHome?.display_name}</strong> &bull; Alerts reach your family call list
+              in order and never call 911 automatically.
             </p>
           </div>
           <button
@@ -155,9 +152,10 @@ export function IncidentsManagerClient() {
             </span>
             <h2 style={{ marginTop: 0 }}>No safety alerts recorded</h2>
             <p className="muted" style={{ marginBottom: "1rem", maxWidth: "58ch" }}>
-              Zero fall or long-lie alerts have been triggered for this home. You can practice the
-              full alert-and-response flow safely anytime using the{" "}
-              <Link href="/ingestion">Synthetic Fall Drill in System Diagnostics</Link>.
+              No falls or floor safety alerts have been triggered for this home. You can try the
+              full alert replay and response flow anytime using a{" "}
+              <Link href="/setup">Practice Alert in Setup</Link> or{" "}
+              <Link href="/ingestion">System Diagnostics</Link>.
             </p>
           </div>
         ) : (
@@ -194,6 +192,9 @@ export function IncidentsManagerClient() {
                           hour: "numeric",
                           minute: "2-digit",
                         })}
+                        {typeof inc.frame_count === "number" && inc.frame_count > 0 && (
+                          <> &bull; {inc.frame_count} frame{inc.frame_count === 1 ? "" : "s"}</>
+                        )}
                       </div>
                       {inc.acked_by && (
                         <div className="small-dim">Handled by {inc.acked_by}</div>
@@ -206,7 +207,7 @@ export function IncidentsManagerClient() {
                           }`}
                           onClick={() => setSelectedId(inc.incident_id)}
                         >
-                          {isSelected ? "Viewing Moment" : "Review Moment"}
+                          {isSelected ? "Playing Moment" : "Replay Moment"}
                         </button>
                       </div>
                     </li>
@@ -241,43 +242,14 @@ export function IncidentsManagerClient() {
                     </div>
                   )}
 
-                  {currentFrame ? (
-                    <div>
-                      <img
-                        className="frame-img"
-                        src={`data:image/jpeg;base64,${currentFrame}`}
-                        alt={`Face-blurred safety alert snapshot in ${detail.room_name}`}
-                      />
-                      {detail.blurred_frames_b64.length > 1 && (
-                        <div className="actions-grid two-col">
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm btn-pill"
-                            disabled={frameIndex === 0}
-                            onClick={() => setFrameIndex((i) => Math.max(0, i - 1))}
-                          >
-                            Previous ({frameIndex + 1}/{detail.blurred_frames_b64.length})
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm btn-pill"
-                            disabled={frameIndex >= detail.blurred_frames_b64.length - 1}
-                            onClick={() =>
-                              setFrameIndex((i) =>
-                                Math.min(detail.blurred_frames_b64.length - 1, i + 1)
-                              )
-                            }
-                          >
-                            Next Frame
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="frame-placeholder">
-                      <span>No face-blurred frame attached (or retention period expired).</span>
-                    </div>
-                  )}
+                  <AlertFramePlayer
+                    framesB64={detail.blurred_frames_b64}
+                    frameMetadata={detail.frame_metadata}
+                    roomName={detail.room_name}
+                    downTier={detail.down_tier}
+                    detectionSummary={detail.detection_summary}
+                    createdAtMs={detail.created_at_ms}
+                  />
 
                   {canWrite && (
                     <div className="actions-grid" style={{ marginTop: "1.1rem" }}>
@@ -290,7 +262,7 @@ export function IncidentsManagerClient() {
                       >
                         {submitting === "i_have_got_it"
                           ? "Recording..."
-                          : "I've Got It — Stop Escalation"}
+                          : "I've Got It — Stop Calling Others"}
                       </button>
                       <div className="actions-grid two-col" style={{ marginTop: 0 }}>
                         <button

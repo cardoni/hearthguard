@@ -136,8 +136,9 @@ export function AskHearthGuardClient() {
                 plus a face-blurred snapshot when relevant.
               </li>
               <li>
-                <strong>Honest about blind spots:</strong> If a room has no camera or visual scene
-                analysis is turned off, HearthGuard tells you clearly instead of guessing.
+                <strong>Honest about rooms without cameras:</strong> If a room has no camera or
+                visual room checks are turned off, HearthGuard tells you clearly instead of
+                guessing.
               </li>
             </ul>
           </div>
@@ -160,7 +161,7 @@ export function AskHearthGuardClient() {
                         ? "Limited camera visibility"
                         : "Grounded in home activity"}
                     </span>
-                    <span className="small-dim">Zero video egress</span>
+                    <span className="small-dim">Private room signals only</span>
                   </div>
 
                   <p style={{ margin: "0 0 0.85rem", fontSize: "1.03rem", lineHeight: 1.6 }}>

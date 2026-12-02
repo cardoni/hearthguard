@@ -196,7 +196,7 @@ export function CareAndAccessClient() {
       );
       setCName("");
       setCPhone("");
-      setNotice("Saved escalation contact.");
+      setNotice("Saved family contact.");
       await loadAll();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Unable to add contact.");
@@ -255,7 +255,7 @@ export function CareAndAccessClient() {
   return (
     <AuthenticatedPageGate
       pageTitle="Care, Alert Rules & Family Access"
-      pageDescription="Choose what is worth interrupting you, configure family response contacts, and manage non-biometric caregiver schedules."
+      pageDescription="Choose what is worth interrupting you, set up your family call list, and manage private caregiver visit schedules."
     >
       <section aria-labelledby="care-heading">
         <div className="page-header">
@@ -273,7 +273,7 @@ export function CareAndAccessClient() {
           {(
             [
               { id: "rules", label: "Alert Preferences" },
-              { id: "contacts", label: `Response Ladder (${contacts.length})` },
+              { id: "contacts", label: `Family Call List (${contacts.length})` },
               { id: "visits", label: `Caregiver Schedules (${schedules.length})` },
               { id: "family", label: `Family Invites (${tokens.length})` },
             ] as const
@@ -308,8 +308,8 @@ export function CareAndAccessClient() {
             <div className="card">
               <h2 style={{ marginTop: 0 }}>What&apos;s worth interrupting you?</h2>
               <p className="small-dim" style={{ marginTop: 0 }}>
-                Fall &amp; motionless long-lie alerts are always active and bypass quiet hours.
-                Toggle routine and overnight check-ins below.
+                Fall and floor safety alerts are always active and bypass quiet hours. Toggle
+                routine and overnight check-ins below.
               </p>
 
               <ToggleRow
@@ -377,7 +377,7 @@ export function CareAndAccessClient() {
               <ToggleRow
                 id="pref-caregiver"
                 title="Caregiver late, short, or missed alerts"
-                description="Non-biometric schedule compliance checks against your weekly windows."
+                description="Private arrival checks against your weekly caregiver windows (no facial recognition)."
                 checked={prefs.caregiver_schedule_alerts_enabled}
                 disabled={!canWrite || savingPrefs}
                 onToggle={() =>
@@ -398,8 +398,8 @@ export function CareAndAccessClient() {
               />
               <ToggleRow
                 id="pref-mobility"
-                title="Passive pose mobility trends (CPU, zero biometrics)"
-                description="Track walking pace proxy, chair-rise transitions, and cautious support/leaning moments for Trends & Doctor's Summary."
+                title="Gentle walking pace & mobility trends (no facial recognition)"
+                description="Notice gradual changes in walking pace, getting up from chairs, and steadying moments for Trends & Doctor's Summary."
                 checked={prefs.mobility_tracking_enabled}
                 disabled={!canWrite || savingPrefs}
                 onToggle={() =>
@@ -411,7 +411,7 @@ export function CareAndAccessClient() {
               <ToggleRow
                 id="pref-scene-hazards"
                 title="Opt-in trip-hazard & kitchen checks (face-blurred)"
-                description="Off by default for zero external video egress. Requires VLM opt-in and respects monthly budget caps."
+                description="Off by default so no video ever leaves HearthGuard. Optional face-blurred room checks when you turn this on."
                 checked={prefs.scene_hazards_enabled}
                 disabled={!canWrite || savingPrefs}
                 onToggle={() =>
@@ -565,15 +565,15 @@ export function CareAndAccessClient() {
           </div>
         )}
 
-        {/* TAB 2: Escalation Contact Ladder */}
+        {/* TAB 2: Family Call List */}
         {tab === "contacts" && (
           <div className="two-col-layout">
             <div className="card">
-              <h2 style={{ marginTop: 0 }}>Escalation Contact Ladder ({contacts.length})</h2>
+              <h2 style={{ marginTop: 0 }}>Family Call List ({contacts.length})</h2>
               <p className="small-dim" style={{ marginTop: 0 }}>
-                For possible falls or long lies, HearthGuard alerts contacts in priority order via
-                push, SMS, and voice phone call (bypassing quiet hours) until someone confirms they
-                have it handled.
+                For possible falls or someone unable to get up, HearthGuard alerts contacts in
+                priority order via push, text, and voice phone call (bypassing quiet hours) until
+                someone confirms they&apos;ve got it.
               </p>
               {contacts.length === 0 ? (
                 <p className="muted">No family contacts added yet.</p>
@@ -612,7 +612,7 @@ export function CareAndAccessClient() {
 
             {canWrite && (
               <div className="card">
-                <h2 style={{ marginTop: 0 }}>Add Response Contact</h2>
+                <h2 style={{ marginTop: 0 }}>Add Family Contact</h2>
                 <form onSubmit={handleAddContact}>
                   <div className="actions-grid two-col" style={{ marginTop: 0 }}>
                     <label htmlFor="contact-name">
@@ -623,7 +623,7 @@ export function CareAndAccessClient() {
                         className="field-input"
                         value={cName}
                         onChange={(e) => setCName(e.target.value)}
-                        placeholder="Primary Responder"
+                        placeholder="Primary Contact"
                         required
                       />
                     </label>
@@ -641,7 +641,7 @@ export function CareAndAccessClient() {
                   </div>
                   <div className="actions-grid two-col" style={{ marginTop: "0.7rem" }}>
                     <label htmlFor="contact-priority">
-                      <span className="muted">Priority Order (1 = First)</span>
+                      <span className="muted">Call Order (1 = First)</span>
                       <input
                         id="contact-priority"
                         type="number"
@@ -701,8 +701,8 @@ export function CareAndAccessClient() {
             <div className="card">
               <h2 style={{ marginTop: 0 }}>Expected Caregiver Windows ({schedules.length})</h2>
               <p className="small-dim" style={{ marginTop: 0 }}>
-                Non-biometric arrival checks notify family if an expected visit hasn&apos;t arrived
-                within the grace window or ends early.
+                Private arrival checks notify your family if an expected caregiver hasn&apos;t
+                arrived within the grace window or leaves early.
               </p>
               {schedules.length === 0 ? (
                 <p className="muted">No caregiver schedules configured yet.</p>

@@ -14,6 +14,7 @@ import {
   fetchHomeLiveIngestion,
   probeHomeCameraNow,
   runHomeSimulation,
+  scanHomeRingClips,
   syncHomeRingDevices,
 } from "@/lib/api";
 
@@ -21,10 +22,16 @@ function stateBadge(state: string): string {
   if (state === "INCIDENT" || state === "DOWN_SUSPECTED" || state === "FAILED") {
     return "status-badge status-danger";
   }
-  if (state === "ACTIVE" || state === "DONE" || state === "ONLINE") {
+  if (state === "ACTIVE" || state === "DONE" || state === "ONLINE" || state === "ANALYZED") {
     return "status-badge status-ok";
   }
-  if (state === "WATCH" || state === "PROCESSING" || state === "PENDING") {
+  if (
+    state === "WATCH" ||
+    state === "PROCESSING" ||
+    state === "PENDING" ||
+    state === "ANALYZING" ||
+    state === "NO_MEDIA"
+  ) {
     return "status-badge status-warn";
   }
   return "status-badge";
@@ -92,7 +99,7 @@ export function LiveIngestionClient() {
       const res = await runHomeSimulation(activeHomeId, { scenario }, accessToken);
       setNotice(
         scenario === "fall_drill"
-          ? `Synthetic Fall Drill completed (${res.status}) in isolated sandbox (${res.camera_id}). Open Safety Alerts to review the face-blurred alert and test acknowledgment.`
+          ? `Synthetic Fall Drill completed (${res.status}) in isolated sandbox (${res.camera_id}). Open Safety Alerts to replay the captured face-blurred frames and test acknowledgment.`
           : `Synthetic Walk-Through Drill completed (${res.status}) in isolated sandbox (${res.camera_id}).`
       );
       await Promise.all([loadLiveState(), refreshSession()]);
@@ -136,6 +143,30 @@ export function LiveIngestionClient() {
       await Promise.all([loadLiveState(), refreshSession()]);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Ring sync failed.");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleScanClips() {
+    if (!activeHomeId || !accessToken) return;
+    setBusy("scan-clips");
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await scanHomeRingClips(activeHomeId, accessToken);
+      if (res.new_clips_found === 0) {
+        setNotice(
+          "Ring clip scan complete — all recent clips are already marked ANALYZED (zero skipped or duplicated)."
+        );
+      } else {
+        setNotice(
+          `Found and analyzed ${res.new_clips_found} new Ring video clip(s); each chunk is now durably marked ANALYZED below.`
+        );
+      }
+      await Promise.all([loadLiveState(), refreshSession()]);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Unable to scan Ring clips.");
     } finally {
       setBusy(null);
     }
@@ -372,15 +403,26 @@ export function LiveIngestionClient() {
               </p>
               <div className="inline-actions">
                 {(data?.ring_accounts.length ?? 0) > 0 && (
-                  <button
-                    type="button"
-                    id="ing-sync-ring-btn"
-                    className="btn btn-primary btn-sm btn-pill"
-                    onClick={handleSyncRing}
-                    disabled={busy !== null}
-                  >
-                    {busy === "ring-sync" ? "Syncing..." : "Sync Ring Cameras"}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      id="ing-sync-ring-btn"
+                      className="btn btn-primary btn-sm btn-pill"
+                      onClick={handleSyncRing}
+                      disabled={busy !== null}
+                    >
+                      {busy === "ring-sync" ? "Syncing..." : "Sync Ring Cameras"}
+                    </button>
+                    <button
+                      type="button"
+                      id="ing-scan-clips-btn"
+                      className="btn btn-ok btn-sm btn-pill"
+                      onClick={handleScanClips}
+                      disabled={busy !== null}
+                    >
+                      {busy === "scan-clips" ? "Scanning Clips..." : "Scan & Analyze New Ring Clips"}
+                    </button>
+                  </>
                 )}
                 <button
                   type="button"
@@ -439,6 +481,103 @@ export function LiveIngestionClient() {
                   </div>
                 </div>
               </div>
+            </div>
+          )}
+        </div>
+
+        {/* Durable Analyzed Video Chunks & Ring Clips Ledger */}
+        <div className="card">
+          <div className="card-header-row">
+            <div>
+              <h2 style={{ margin: 0 }}>
+                Analyzed Video Chunks &amp; Ring Clips (
+                {data?.analyzed_chunk_counts?.ANALYZED ?? 0} Analyzed)
+              </h2>
+              <p className="small-dim" style={{ margin: "0.2rem 0 0" }}>
+                Every incoming Ring clip, live RTSPS burst, snapshot, and WebRTC capture is
+                deduplicated and durably marked <code className="code-chip">ANALYZED</code> once
+                vision inference completes.
+              </p>
+            </div>
+            {data?.analyzed_chunk_counts && (
+              <div className="inline-actions">
+                <span className="status-badge status-ok">
+                  {data.analyzed_chunk_counts.ANALYZED} Analyzed
+                </span>
+                {(data.analyzed_chunk_counts.NO_MEDIA ?? 0) > 0 && (
+                  <span className="status-badge status-warn">
+                    {data.analyzed_chunk_counts.NO_MEDIA} No Media
+                  </span>
+                )}
+                {(data.analyzed_chunk_counts.FAILED ?? 0) > 0 && (
+                  <span className="status-badge status-danger">
+                    {data.analyzed_chunk_counts.FAILED} Failed
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          {(data?.recent_analyzed_chunks?.length ?? 0) === 0 ? (
+            <p className="muted" style={{ marginBottom: 0 }}>
+              No video chunks analyzed yet. Trigger motion on a linked Ring camera, click{" "}
+              <strong>Scan &amp; Analyze New Ring Clips</strong>, or run a Synthetic Drill above.
+            </p>
+          ) : (
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Analyzed At</th>
+                    <th>Camera</th>
+                    <th>Source</th>
+                    <th>Status</th>
+                    <th>Frames / People</th>
+                    <th>Detection Result</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data?.recent_analyzed_chunks?.slice(0, 15).map((ch) => (
+                    <tr key={ch.chunk_id}>
+                      <td className="tabular-nums">
+                        {fmtTime(ch.analyzed_at_ms ?? ch.created_at_ms)}
+                      </td>
+                      <td>
+                        <code className="code-chip">{ch.camera_id}</code>
+                      </td>
+                      <td>
+                        <code className="code-chip">{ch.source_kind}</code>
+                      </td>
+                      <td>
+                        <span className={stateBadge(ch.status)}>{ch.status}</span>
+                        {ch.incident_triggered && (
+                          <div style={{ marginTop: "0.25rem" }}>
+                            <Link href="/incidents" className="status-badge status-danger">
+                              Alert &rarr; Replay
+                            </Link>
+                          </div>
+                        )}
+                      </td>
+                      <td className="tabular-nums">
+                        <strong>{ch.frames_analyzed}</strong> frames
+                        <div className="small-dim">
+                          {ch.frames_with_person} w/ person (max {ch.persons_detected_max})
+                        </div>
+                      </td>
+                      <td style={{ maxWidth: "34ch" }}>
+                        <div style={{ fontSize: "0.86rem" }}>
+                          {ch.detection_summary || "—"}
+                        </div>
+                        {ch.avg_inference_ms > 0 && (
+                          <div className="small-dim tabular-nums">
+                            Avg infer: {ch.avg_inference_ms.toFixed(1)} ms/frame
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
         </div>

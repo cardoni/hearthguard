@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 import structlog
@@ -28,6 +28,7 @@ from hearthguard_core.schemas import TelemetryEvent, TelemetryEventType
 logger = structlog.get_logger(__name__)
 
 AckAction = Literal["i_have_got_it", "false_alarm", "called_911"]
+MAX_INCIDENT_FRAMES = 16
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,8 @@ class IncidentView:
     acked_at_ms: int | None
     blurred_frames_b64: list[str]
     created_at_ms: int
+    frame_metadata: list[dict[str, Any]] = field(default_factory=list)
+    detection_summary: str = ""
     disclaimer: str = "HearthGuard is a general-wellness monitor and never calls 911 automatically."
 
 
@@ -82,6 +85,48 @@ class IncidentEscalationService:
             return await self._record_stood_back_up(event)
         return None
 
+    @staticmethod
+    def _extract_event_frames_and_meta(
+        event: TelemetryEvent,
+    ) -> tuple[list[str], list[dict[str, Any]]]:
+        raw_meta = event.details.get("frame_metadata")
+        meta_list: list[dict[str, Any]] = (
+            [dict(m) for m in raw_meta if isinstance(m, dict)] if isinstance(raw_meta, list) else []
+        )
+        frames: list[str] = []
+        aligned_meta: list[dict[str, Any]] = []
+        for idx, f in enumerate(event.blurred_frames_b64):
+            if not f:
+                continue
+            frames.append(f)
+            if idx < len(meta_list):
+                aligned_meta.append(meta_list[idx])
+            else:
+                aligned_meta.append(
+                    {
+                        "timestamp_ms": event.timestamp_ms,
+                        "camera_state": event.camera_state.value,
+                        "phase": "alert_confirmed",
+                        "caption": f"Captured frame in {event.room_name}",
+                    }
+                )
+            if len(frames) >= MAX_INCIDENT_FRAMES:
+                break
+
+        if not frames and event.blurred_frame_b64:
+            frames.append(event.blurred_frame_b64)
+            aligned_meta.append(
+                meta_list[0]
+                if meta_list
+                else {
+                    "timestamp_ms": event.timestamp_ms,
+                    "camera_state": event.camera_state.value,
+                    "phase": "alert_confirmed",
+                    "caption": f"Alert confirmed in {event.room_name}",
+                }
+            )
+        return frames, aligned_meta
+
     async def _open_or_attach_incident(self, event: TelemetryEvent) -> IncidentRow:
         now_ms = self._clock.now_ms()
         cluster_id = event.details.get("cluster_id")
@@ -90,6 +135,7 @@ class IncidentEscalationService:
             if cluster_id is not None
             else f"{event.home_id}:{event.camera_id}:bucket:{event.timestamp_ms // self._cluster_window_ms}"
         )
+        incoming_frames, incoming_meta = self._extract_event_frames_and_meta(event)
 
         async with self._db.session() as session, session.begin():
             # Strict cluster idempotency: reuse any open incident on this camera/cluster
@@ -105,11 +151,21 @@ class IncidentEscalationService:
             )
             existing = (await session.execute(existing_stmt)).scalar_one_or_none()
             if existing is not None:
-                if event.blurred_frame_b64:
+                if incoming_frames:
                     frames: list[str] = json.loads(existing.blurred_frames_json)
-                    if len(frames) < 8 and event.blurred_frame_b64 not in frames:
-                        frames.append(event.blurred_frame_b64)
-                        existing.blurred_frames_json = json.dumps(frames)
+                    raw_details = json.loads(existing.details_json) if existing.details_json else {}
+                    if not isinstance(raw_details, dict):
+                        raw_details = {}
+                    existing_meta = raw_details.get("frame_metadata")
+                    if not isinstance(existing_meta, list):
+                        existing_meta = []
+                    for fr, fm in zip(incoming_frames, incoming_meta, strict=False):
+                        if len(frames) < MAX_INCIDENT_FRAMES and fr not in frames:
+                            frames.append(fr)
+                            existing_meta.append(fm)
+                    existing.blurred_frames_json = json.dumps(frames)
+                    raw_details["frame_metadata"] = existing_meta
+                    existing.details_json = json.dumps(raw_details)
                 existing.updated_at_ms = now_ms
                 return existing
 
@@ -117,8 +173,10 @@ class IncidentEscalationService:
             retention_days = home.incident_retention_days if home is not None else 30
             resident_name = home.display_name if home is not None else "Resident"
 
+            details_payload = dict(event.details)
+            details_payload["frame_metadata"] = incoming_meta
+
             inc_id = str(uuid4())
-            frames_init = [event.blurred_frame_b64] if event.blurred_frame_b64 else []
             incident = IncidentRow(
                 incident_id=inc_id,
                 org_id=event.org_id,
@@ -129,8 +187,8 @@ class IncidentEscalationService:
                 down_tier=event.down_tier.value,
                 status="OPEN",
                 resident_display_name=resident_name,
-                blurred_frames_json=json.dumps(frames_init),
-                details_json=json.dumps(event.details),
+                blurred_frames_json=json.dumps(incoming_frames),
+                details_json=json.dumps(details_payload),
                 escalation_step_index=0,
                 next_escalation_at_ms=now_ms,
                 retention_expires_at_ms=now_ms + retention_days * 86_400_000,
@@ -167,9 +225,28 @@ class IncidentEscalationService:
             inc.updated_at_ms = now_ms
             if event.blurred_frame_b64:
                 frames: list[str] = json.loads(inc.blurred_frames_json)
-                if len(frames) < 8:
+                if len(frames) < MAX_INCIDENT_FRAMES:
                     frames.append(event.blurred_frame_b64)
                     inc.blurred_frames_json = json.dumps(frames)
+                    raw_details = json.loads(inc.details_json) if inc.details_json else {}
+                    if isinstance(raw_details, dict):
+                        fmeta = raw_details.get("frame_metadata")
+                        if not isinstance(fmeta, list):
+                            fmeta = []
+                        rec_meta = event.details.get("frame_metadata")
+                        if isinstance(rec_meta, dict):
+                            fmeta.append(rec_meta)
+                        else:
+                            fmeta.append(
+                                {
+                                    "timestamp_ms": event.timestamp_ms,
+                                    "phase": "stood_back_up",
+                                    "caption": f"Movement update: stood back up in {inc.room_name}",
+                                    "camera_state": event.camera_state.value,
+                                }
+                            )
+                        raw_details["frame_metadata"] = fmeta
+                        inc.details_json = json.dumps(raw_details)
 
             contacts = await self._load_enabled_contacts(session, inc.home_id)
 
@@ -406,6 +483,18 @@ class IncidentEscalationService:
                     viewed_at_ms=now_ms,
                 )
             )
+            parsed_details = json.loads(inc.details_json) if inc.details_json else {}
+            raw_meta = (
+                parsed_details.get("frame_metadata") if isinstance(parsed_details, dict) else []
+            )
+            frame_meta = (
+                [m for m in raw_meta if isinstance(m, dict)] if isinstance(raw_meta, list) else []
+            )
+            det_summary = (
+                str(parsed_details.get("detection_summary") or "")
+                if isinstance(parsed_details, dict)
+                else ""
+            )
             return IncidentView(
                 incident_id=inc.incident_id,
                 home_id=inc.home_id,
@@ -422,6 +511,8 @@ class IncidentEscalationService:
                 acked_at_ms=inc.acked_at_ms,
                 blurred_frames_b64=json.loads(inc.blurred_frames_json),
                 created_at_ms=inc.created_at_ms,
+                frame_metadata=frame_meta,
+                detection_summary=det_summary,
             )
 
     async def acknowledge_incident(

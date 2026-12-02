@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -394,6 +395,69 @@ class PowerAwareSnapshotProvider:
         return SnapshotResult(frame=None, is_fresh=False, source_kind="unavailable")
 
 
+def decode_clip_bytes_video_only(
+    clip_bytes: bytes,
+    *,
+    camera_id: str,
+    home_id: str,
+    org_id: str = "family_default",
+    base_timestamp_ms: int = 0,
+    target_fps: float = 3.0,
+    max_frames: int = 24,
+    provider: CameraProvider = CameraProvider.RING_PARTNER,
+) -> list[VideoFrame]:
+    """Decode an in-memory MP4/H.264 clip strictly video-only (`allowed_media_types=video`).
+
+    Enforces CA Penal Code §632 at the FFmpeg C demuxer level: audio streams are never opened
+    or decoded. Decimates frames to `target_fps` (bounded to `max_frames`) to stay within
+    CPU ONNX cost budgets.
+    """
+    if not clip_bytes:
+        return []
+    min_interval_ms = round(1000.0 / max(target_fps, 0.2))
+    frames: list[VideoFrame] = []
+    last_emit_offset_ms = -1
+    buf = io.BytesIO(clip_bytes)
+
+    with av.open(buf, mode="r", options={"allowed_media_types": "video"}) as container:
+        if not container.streams.video:
+            return frames
+        vstream = container.streams.video[0]
+        time_base = float(vstream.time_base) if vstream.time_base else 1.0 / 30.0
+        for idx, frame in enumerate(container.decode(vstream)):
+            offset_ms = (
+                round(frame.pts * time_base * 1000)
+                if frame.pts is not None
+                else round(idx * (1000.0 / 15.0))
+            )
+            if last_emit_offset_ms >= 0 and (offset_ms - last_emit_offset_ms) < min_interval_ms:
+                continue
+            bgr = np.asarray(frame.to_ndarray(format="bgr24"), dtype=np.uint8)
+            h, w = bgr.shape[:2]
+            ts_ms = base_timestamp_ms + max(0, offset_ms)
+            frames.append(
+                VideoFrame(
+                    image_bgr=bgr,
+                    metadata=FrameMetadata(
+                        camera_id=camera_id,
+                        home_id=home_id,
+                        org_id=org_id,
+                        timestamp_ms=ts_ms,
+                        width=w,
+                        height=h,
+                        frame_index=len(frames),
+                        is_ir_night=detect_ir_night_mode(bgr),
+                        provider=provider,
+                        has_audio=False,
+                    ),
+                )
+            )
+            last_emit_offset_ms = offset_ms
+            if len(frames) >= max_frames:
+                break
+    return frames
+
+
 class HistoryEventPoller:
     """Fallback EventIngestSource polling `/v1/history/devices/{id}/events` if staging skips webhooks."""
 
@@ -415,8 +479,15 @@ class HistoryEventPoller:
         max_ts = since_ms or 0
         for ev in events:
             max_ts = max(max_ts, ev.timestamp_ms)
-            is_human_tagged = ev.event_type == "motion_detected" and ev.sub_type == "human"
-            is_raw_history_motion = ev.event_type == "motion" and ev.sub_type in ("human", "motion")
+            is_human_tagged = (
+                ev.event_type == "motion_detected" and ev.sub_type == "human"
+            ) or ev.event_type == "person_detected"
+            is_raw_history_motion = ev.event_type in (
+                "motion",
+                "ding",
+                "recording_available",
+                "video_available",
+            ) and ev.sub_type in ("human", "motion", "")
             if is_human_tagged or is_raw_history_motion:
                 triggers.append(
                     MotionTriggerEvent(
@@ -425,6 +496,8 @@ class HistoryEventPoller:
                         home_id=home_id,
                         org_id=org_id,
                         timestamp_ms=ev.timestamp_ms,
+                        end_timestamp_ms=ev.end_timestamp_ms,
+                        event_id=ev.event_id,
                         sub_type="human",
                         provider=CameraProvider.RING_PARTNER,
                     )

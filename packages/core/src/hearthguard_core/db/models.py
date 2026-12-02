@@ -529,6 +529,39 @@ class CameraLiveFrameRow(Base):
     expires_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
 
+class AnalyzedMediaChunkRow(Base):
+    """Durable ledger marking every incoming Ring clip, RTSPS burst, snapshot, or live capture as analyzed."""
+
+    __tablename__ = "analyzed_media_chunks"
+    __table_args__ = (
+        Index("ux_analyzed_chunks_external_key", "external_chunk_key", unique=True),
+        Index("ix_analyzed_chunks_home_created", "home_id", "created_at_ms"),
+    )
+
+    chunk_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    home_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("homes.home_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    camera_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    job_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    external_chunk_key: Mapped[str] = mapped_column(String(192), nullable=False)
+    source_kind: Mapped[str] = mapped_column(String(32), nullable=False, default="ring_clip")
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="PENDING", index=True)
+    chunk_started_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    chunk_ended_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    frames_analyzed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    frames_with_person: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    persons_detected_max: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    avg_inference_ms: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    final_camera_state: Mapped[str] = mapped_column(String(24), nullable=False, default="IDLE")
+    incident_triggered: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    detection_summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    events_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    analyzed_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+
 def row_to_dict(row: Base) -> dict[str, Any]:
     """Utility serializer for structured logging and diagnostics (never log raw tokens)."""
     return {c.name: getattr(row, c.name) for c in row.__table__.columns}

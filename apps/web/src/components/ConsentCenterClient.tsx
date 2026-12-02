@@ -36,6 +36,7 @@ export function ConsentCenterClient() {
   const [acceptedBy, setAcceptedBy] = useState("");
   const [consents, setConsents] = useState<ConsentRecordSummary[]>([]);
   const [entitlement, setEntitlement] = useState<HomeEntitlementSummary | null>(null);
+  const [cameraCount, setCameraCount] = useState(0);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -50,7 +51,10 @@ export function ConsentCenterClient() {
         fetchHomeDashboard(activeHomeId, accessToken).catch(() => null),
       ]);
       setConsents(rows);
-      if (dash) setEntitlement(dash.entitlement);
+      if (dash) {
+        setEntitlement(dash.entitlement);
+        setCameraCount(dash.cameras.length);
+      }
       setError(null);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Unable to load consent ledger.");
@@ -122,7 +126,8 @@ export function ConsentCenterClient() {
             <div className="pipeline-step-num">CCPA / CPRA / BIPA</div>
             <div className="pipeline-step-title">Zero Biometrics</div>
             <p className="small-dim" style={{ margin: 0 }}>
-              Anonymous 17-point body posture only. Zero facial recognition or caregiver scoring.
+              Anonymous body posture only. No facial recognition, no biometrics, and no caregiver
+              scoring.
             </p>
           </div>
           <div className="pipeline-step">
@@ -144,17 +149,63 @@ export function ConsentCenterClient() {
 
         {entitlement && (
           <div className="card">
-            <div className="card-header-row" style={{ marginBottom: "0.35rem" }}>
-              <h2 style={{ margin: 0 }}>Whole-Home Plan</h2>
+            <div className="card-header-row" style={{ marginBottom: "0.5rem" }}>
+              <div>
+                <h2 style={{ margin: 0 }}>Whole-Home Plan &amp; Billing</h2>
+                <span className="small-dim">
+                  Billing provider: <code className="code-chip">{entitlement.billing_provider}</code>{" "}
+                  &bull; Plan: <strong>{entitlement.plan_tier}</strong>
+                </span>
+              </div>
               <span className={`status-badge ${entitlement.allowed ? "status-ok" : "status-warn"}`}>
                 {entitlement.entitlement_status}
               </span>
             </div>
-            <p className="muted" style={{ margin: 0 }}>
-              Plan: <strong>{entitlement.plan_tier}</strong> &bull; Up to{" "}
-              <strong>{entitlement.max_cameras} cameras</strong> included ($
-              {(entitlement.monthly_price_cents / 100).toFixed(2)}/mo flat per home)
+            <p className="muted" style={{ margin: "0 0 0.7rem" }}>
+              Flat whole-home rate: <strong>${(entitlement.monthly_price_cents / 100).toFixed(2)}/mo</strong>{" "}
+              for up to <strong>{entitlement.max_cameras} cameras</strong> &mdash; zero per-camera
+              surcharges.
             </p>
+            <div style={{ marginBottom: "0.85rem" }}>
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  fontSize: "0.84rem",
+                  marginBottom: "0.25rem",
+                }}
+              >
+                <span>Connected Cameras</span>
+                <strong className="tabular-nums">
+                  {cameraCount} / {entitlement.max_cameras} included
+                </strong>
+              </div>
+              <div
+                style={{
+                  height: 8,
+                  borderRadius: 999,
+                  background: "var(--surface-soft)",
+                  overflow: "hidden",
+                }}
+              >
+                <div
+                  style={{
+                    height: "100%",
+                    width: `${Math.min(100, Math.round((cameraCount / Math.max(1, entitlement.max_cameras)) * 100))}%`,
+                    background: "var(--brand-sage)",
+                    borderRadius: 999,
+                  }}
+                />
+              </div>
+            </div>
+            <div className="inline-actions">
+              <Link href="/setup" className="btn btn-secondary btn-sm btn-pill">
+                Add Ring or LAN Camera
+              </Link>
+              <Link href="/pricing" className="btn btn-ghost btn-sm">
+                Compare Plans &rarr;
+              </Link>
+            </div>
           </div>
         )}
 

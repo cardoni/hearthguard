@@ -78,6 +78,8 @@ class RingWebhookEvent:
     camera_id: str | None
     account_id: str | None = None
     timestamp_ms: int | None = None
+    end_timestamp_ms: int | None = None
+    event_id: str | None = None
     component_ids: tuple[str, ...] = ()
 
 
@@ -119,12 +121,29 @@ def parse_ring_webhook_payload(payload: dict[str, Any]) -> RingWebhookEvent:
                     break
     camera_id = str(camera_id_raw).strip() or None
 
-    raw_ts = attrs.get("timestamp") or payload.get("timestamp")
+    raw_ts = (
+        attrs.get("start")
+        or attrs.get("start_timestamp")
+        or attrs.get("timestamp")
+        or payload.get("timestamp")
+    )
     ts_ms: int | None = None
     if isinstance(raw_ts, int):
         ts_ms = raw_ts
     elif isinstance(raw_ts, str) and raw_ts.strip().isdigit():
         ts_ms = int(raw_ts.strip())
+
+    raw_end_ts = attrs.get("end") or attrs.get("end_timestamp") or payload.get("end_timestamp")
+    end_ts_ms: int | None = None
+    if isinstance(raw_end_ts, int):
+        end_ts_ms = raw_end_ts
+    elif isinstance(raw_end_ts, str) and raw_end_ts.strip().isdigit():
+        end_ts_ms = int(raw_end_ts.strip())
+
+    event_id_raw = str(
+        data.get("id") or attrs.get("event_id") or payload.get("event_id") or ""
+    ).strip()
+    event_id = event_id_raw or None
 
     raw_comps = attrs.get("component_ids")
     comp_ids = tuple(str(c) for c in raw_comps) if isinstance(raw_comps, list) else ()
@@ -136,6 +155,8 @@ def parse_ring_webhook_payload(payload: dict[str, Any]) -> RingWebhookEvent:
         camera_id=camera_id,
         account_id=account_id,
         timestamp_ms=ts_ms,
+        end_timestamp_ms=end_ts_ms,
+        event_id=event_id,
         component_ids=comp_ids,
     )
 
@@ -796,7 +817,7 @@ class RingPartnerClient:
         start_ms: int,
         end_ms: int,
         component_id: str | None = None,
-    ) -> bytes:
+    ) -> bytes | None:
         # TODO(verify): Confirm exact JSON:API request body fields for POST /v1/devices/{id}/media/video/download
         # via Ring MCP / official Python recording sample before enabling pre-roll clip fetches.
         payload: dict[str, Any] = {
@@ -811,9 +832,13 @@ class RingPartnerClient:
             access_token=access_token,
             json_body=payload,
         )
+        if resp.status_code == 404:
+            return None
         resp = await self._follow_media_redirect(resp, access_token=access_token)
+        if resp.status_code == 404:
+            return None
         resp.raise_for_status()
-        return bytes(resp.content)
+        return bytes(resp.content) if resp.content else None
 
 
 def _resolve_included_attrs(

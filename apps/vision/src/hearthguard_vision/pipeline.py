@@ -6,6 +6,7 @@ on LAN bridges / bespoke edge hardware tomorrow, emitting typed TelemetryEvents.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 
 import structlog
@@ -38,6 +39,10 @@ class CameraRuntime:
     feature_extractor: PostureFeatureExtractor
     state_machine: CameraStateMachine
     mobility_analyzer: PassiveMobilityAnalyzer
+    pre_event_frames: deque[tuple[str, dict[str, object]]] = field(
+        default_factory=lambda: deque(maxlen=6)
+    )
+    last_pre_event_capture_ms: int = 0
 
 
 @dataclass(frozen=True)
@@ -148,27 +153,72 @@ class VisionPipeline:
 
         runtime.feature_extractor.prune_stale({t.track_id for t in tracks}, ts_ms)
 
-        # Only encode a face-blurred frame when potentially transitioning into suspicion/incident
-        need_frame = include_blurred_snapshots and (
-            any(f.is_low_or_seated for f in features.values())
-            or runtime.state_machine.state.value in ("DOWN_SUSPECTED", "INCIDENT")
+        # Encode a face-blurred frame during suspicion/incident OR throttled (400ms) into the
+        # in-memory pre-event ring buffer while a person is tracked (never persisted unless incident fires).
+        is_suspected_or_incident = runtime.state_machine.state.value in (
+            "DOWN_SUSPECTED",
+            "INCIDENT",
         )
-        blurred_b64 = (
-            encode_blurred_jpeg_b64(
+        need_incident_frame = include_blurred_snapshots and (
+            any(f.is_low_or_seated for f in features.values()) or is_suspected_or_incident
+        )
+        need_pre_event_frame = (
+            include_blurred_snapshots
+            and bool(tracks)
+            and not is_suspected_or_incident
+            and (ts_ms - runtime.last_pre_event_capture_ms) >= 400
+        )
+        blurred_b64: str | None = None
+        blurred_meta: dict[str, object] | None = None
+        if need_incident_frame or need_pre_event_frame:
+            blurred_b64 = encode_blurred_jpeg_b64(
                 frame.image_bgr,
                 tracks,
                 blur_faces=self.home_config.blur_faces_default,
             )
-            if need_frame
-            else None
-        )
+            primary_track = tracks[0] if tracks else None
+            primary_feat = features.get(primary_track.track_id) if primary_track else None
+            blurred_meta = {
+                "timestamp_ms": ts_ms,
+                "camera_state": runtime.state_machine.state.value,
+                "person_count": len(tracks),
+                "phase": "before_alert",
+                "caption": (
+                    f"Person detected in {runtime.config.room_name}"
+                    if tracks
+                    else f"Monitoring {runtime.config.room_name}"
+                ),
+            }
+            if primary_track is not None:
+                blurred_meta["bbox"] = {
+                    "x1": round(primary_track.bbox.x1, 4),
+                    "y1": round(primary_track.bbox.y1, 4),
+                    "x2": round(primary_track.bbox.x2, 4),
+                    "y2": round(primary_track.bbox.y2, 4),
+                }
+            if primary_feat is not None:
+                blurred_meta["torso_angle_deg"] = round(primary_feat.torso_angle_deg, 1)
+                if primary_feat.is_clearly_upright:
+                    blurred_meta["caption"] = f"Upright activity in {runtime.config.room_name}"
+                elif primary_feat.is_low_or_seated:
+                    blurred_meta["caption"] = (
+                        f"Low posture in {runtime.config.room_name} "
+                        f"(torso {round(primary_feat.torso_angle_deg)} deg)"
+                    )
+
+        pre_event_snapshot = list(runtime.pre_event_frames) if need_incident_frame else None
+        if need_pre_event_frame and blurred_b64 is not None and blurred_meta is not None:
+            runtime.pre_event_frames.append((blurred_b64, dict(blurred_meta)))
+            runtime.last_pre_event_capture_ms = ts_ms
 
         cam_events = runtime.state_machine.step(
             tracks=tracks,
             features_by_track=features,
             zones_by_track=zones,
             timestamp_ms=ts_ms,
-            blurred_frame_b64=blurred_b64,
+            blurred_frame_b64=blurred_b64 if need_incident_frame else None,
+            blurred_frame_meta=blurred_meta if need_incident_frame else None,
+            pre_event_frames=pre_event_snapshot,
             from_watch_poll=from_watch_poll,
         )
 

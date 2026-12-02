@@ -20,8 +20,8 @@ export function SiteFooter() {
               </span>
             </Link>
             <p className="muted" style={{ maxWidth: "36ch", margin: "0.4rem 0 0" }}>
-              Calm, video-only fall &amp; long-lie detection, daily reassurance, and routine trends
-              on the cameras already in the home. Built to feel like care, never surveillance.
+              Calm, video-only fall detection, daily reassurance, and gentle routine trends on the
+              cameras already in the home. Built to feel like care, never surveillance.
             </p>
           </div>
 

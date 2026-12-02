@@ -340,6 +340,8 @@ class MotionTriggerEvent(BaseModel):
     home_id: str
     org_id: str = "family_default"
     timestamp_ms: int
+    end_timestamp_ms: int | None = None
+    event_id: str | None = None
     sub_type: Literal["human", "motion"] = "human"
     provider: CameraProvider = CameraProvider.RING_PARTNER
 
@@ -364,3 +366,4 @@ class TelemetryEvent(BaseModel):
     zone_type: ZoneType | None = None
     details: dict[str, Any] = Field(default_factory=dict)
     blurred_frame_b64: str | None = None
+    blurred_frames_b64: list[str] = Field(default_factory=list)
