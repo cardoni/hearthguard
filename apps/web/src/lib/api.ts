@@ -46,6 +46,23 @@ export interface AuthSessionResponse {
   homes: SessionHomeSummary[];
 }
 
+export interface IncidentFrameMeta {
+  timestamp_ms?: number;
+  offset_sec?: number;
+  phase?: "before_alert" | "descent_detected" | "on_floor" | "alert_confirmed" | "stood_back_up" | string;
+  caption?: string;
+  camera_state?: string;
+  down_tier?: string;
+  person_count?: number;
+  torso_angle_deg?: number;
+  bbox?: {
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+  };
+}
+
 export interface IncidentAckView {
   incident_id: string;
   room_name: string;
@@ -59,6 +76,8 @@ export interface IncidentAckView {
   acked_channel: string | null;
   acked_at_ms: number | null;
   blurred_frames_b64: string[];
+  frame_metadata?: IncidentFrameMeta[];
+  detection_summary?: string;
   created_at_ms: number;
   disclaimer: string;
   viewer_contact_name: string;
@@ -74,6 +93,7 @@ export interface IncidentListItem {
   ack_action: AckAction | null;
   acked_by: string | null;
   acked_channel: string | null;
+  frame_count?: number;
   created_at_ms: number;
 }
 
@@ -237,6 +257,28 @@ export interface TelemetryStreamItem {
   timestamp_ms: number;
 }
 
+export interface AnalyzedMediaChunkItem {
+  chunk_id: string;
+  camera_id: string;
+  job_id: string | null;
+  external_chunk_key: string;
+  source_kind: string;
+  status: "PENDING" | "ANALYZING" | "ANALYZED" | "NO_MEDIA" | "FAILED" | string;
+  chunk_started_at_ms: number | null;
+  chunk_ended_at_ms: number | null;
+  frames_analyzed: number;
+  frames_with_person: number;
+  persons_detected_max: number;
+  avg_inference_ms: number;
+  final_camera_state: string;
+  incident_triggered: boolean;
+  detection_summary: string;
+  events: string[];
+  error_message: string | null;
+  created_at_ms: number;
+  analyzed_at_ms: number | null;
+}
+
 export interface HomeLiveIngestionView {
   home_id: string;
   display_name: string;
@@ -253,6 +295,14 @@ export interface HomeLiveIngestionView {
     FAILED: number;
     [key: string]: number;
   };
+  analyzed_chunk_counts?: {
+    ANALYZED: number;
+    ANALYZING: number;
+    NO_MEDIA: number;
+    FAILED: number;
+    [key: string]: number;
+  };
+  recent_analyzed_chunks?: AnalyzedMediaChunkItem[];
   recent_jobs: VisionJobItem[];
   recent_webhooks: WebhookDedupeItem[];
   live_frames: LiveCameraFrame[];
@@ -1219,4 +1269,126 @@ export async function fetchHomeTrends(
     throw new Error(await parseError(res, "Unable to load routine trends"));
   }
   return (await res.json()) as HomeTrendsView;
+}
+
+export async function fetchHomeAnalyzedChunks(
+  homeId: string,
+  accessToken: string,
+  limit = 40
+): Promise<AnalyzedMediaChunkItem[]> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/analyzed-chunks?limit=${limit}`,
+    {
+      headers: authHeaders(accessToken),
+      cache: "no-store",
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to load analyzed video chunks"));
+  }
+  const data = (await res.json()) as { chunks: AnalyzedMediaChunkItem[] };
+  return data.chunks;
+}
+
+export async function scanHomeRingClips(
+  homeId: string,
+  accessToken: string
+): Promise<{
+  home_id: string;
+  new_clips_found: number;
+  processed_jobs: Array<{ job_id: string; status: string; last_error: string | null }>;
+}> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/cameras/scan-clips`,
+    {
+      method: "POST",
+      headers: authHeaders(accessToken),
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to scan Ring clips"));
+  }
+  return (await res.json()) as {
+    home_id: string;
+    new_clips_found: number;
+    processed_jobs: Array<{ job_id: string; status: string; last_error: string | null }>;
+  };
+}
+
+export async function registerHomeCamera(
+  homeId: string,
+  payload: {
+    room_name: string;
+    provider: "lan_rtsp" | "edge_device" | "replay_file";
+    power_source: "wired" | "battery" | "unknown";
+    camera_id?: string;
+  },
+  accessToken: string
+): Promise<{
+  camera_id: string;
+  home_id: string;
+  room_name: string;
+  provider: string;
+  power_source: string;
+  online_status: string;
+  video_only_enforced: boolean;
+}> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/cameras/register`,
+    {
+      method: "POST",
+      headers: authHeaders(accessToken),
+      body: JSON.stringify(payload),
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to register camera"));
+  }
+  return (await res.json()) as {
+    camera_id: string;
+    home_id: string;
+    room_name: string;
+    provider: string;
+    power_source: string;
+    online_status: string;
+    video_only_enforced: boolean;
+  };
+}
+
+export interface RpmMobilityReport {
+  schema_version: string;
+  home_id: string;
+  display_name: string;
+  window_days: number;
+  disclaimer: string;
+  privacy_mode: string;
+  summary: {
+    avg_walking_speed_mps: number | null;
+    avg_cadence_spm: number | null;
+    total_sit_to_stand: number;
+    avg_sit_to_stand_sec: number | null;
+    total_support_leaning_events: number;
+    total_active_minutes: number;
+    total_near_misses: number;
+    total_hazards: number;
+    days_with_mobility_data: number;
+  };
+}
+
+export async function fetchRpmHomeMobility(
+  homeId: string,
+  accessToken: string,
+  days = 28
+): Promise<RpmMobilityReport> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/v1/rpm/homes/${encodeURIComponent(homeId)}/mobility?days=${days}`,
+    {
+      headers: authHeaders(accessToken),
+      cache: "no-store",
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to load RPM mobility report"));
+  }
+  return (await res.json()) as RpmMobilityReport;
 }

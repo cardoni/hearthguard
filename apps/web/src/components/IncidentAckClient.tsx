@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { AlertFramePlayer } from "@/components/AlertFramePlayer";
 import {
   type AckAction,
   type IncidentAckView,
@@ -18,7 +19,6 @@ export function IncidentAckClient({ token }: Props) {
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState<AckAction | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [frameIndex, setFrameIndex] = useState(0);
 
   useEffect(() => {
     let active = true;
@@ -27,7 +27,6 @@ export function IncidentAckClient({ token }: Props) {
       .then((data) => {
         if (!active) return;
         setIncident(data);
-        setFrameIndex(Math.max(0, data.blurred_frames_b64.length - 1));
         setError(null);
       })
       .catch((err: unknown) => {
@@ -95,7 +94,6 @@ export function IncidentAckClient({ token }: Props) {
     minute: "2-digit",
     second: "2-digit",
   });
-  const currentFrame = incident.blurred_frames_b64[frameIndex];
 
   return (
     <div className="container container-narrow main-content">
@@ -144,42 +142,15 @@ export function IncidentAckClient({ token }: Props) {
         )}
 
         <div className="card">
-          <h2 style={{ marginTop: 0 }}>1. Review Face-Blurred Snapshot</h2>
-          {currentFrame ? (
-            <>
-              <img
-                className="frame-img"
-                src={`data:image/jpeg;base64,${currentFrame}`}
-                alt={`Face-blurred camera snapshot from ${incident.room_name} at ${detectedAt}`}
-              />
-              {incident.blurred_frames_b64.length > 1 && (
-                <div className="actions-grid two-col">
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-pill"
-                    disabled={frameIndex === 0}
-                    onClick={() => setFrameIndex((i) => Math.max(0, i - 1))}
-                  >
-                    Previous ({frameIndex + 1}/{incident.blurred_frames_b64.length})
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-pill"
-                    disabled={frameIndex >= incident.blurred_frames_b64.length - 1}
-                    onClick={() =>
-                      setFrameIndex((i) =>
-                        Math.min(incident.blurred_frames_b64.length - 1, i + 1)
-                      )
-                    }
-                  >
-                    Next Frame
-                  </button>
-                </div>
-              )}
-            </>
-          ) : (
-            <p className="muted">No stored snapshot attached (or retention period expired).</p>
-          )}
+          <h2 style={{ marginTop: 0 }}>1. Replay Face-Blurred Detection Frames</h2>
+          <AlertFramePlayer
+            framesB64={incident.blurred_frames_b64}
+            frameMetadata={incident.frame_metadata}
+            roomName={incident.room_name}
+            downTier={incident.down_tier}
+            detectionSummary={incident.detection_summary}
+            createdAtMs={incident.created_at_ms}
+          />
         </div>
 
         <div className="card">

@@ -67,6 +67,8 @@ class CameraStateMachine:
         self._suspected_cluster_id: int | None = None
         self._suspected_vlm_checked: bool = False
         self._suspected_frames_b64: list[str] = []
+        self._suspected_frame_meta: list[dict[str, object]] = []
+        self._last_suspected_capture_ms: int = 0
         self._recovery_upright_since_ms: int | None = None
         self._stood_back_up_emitted: bool = False
 
@@ -98,6 +100,7 @@ class CameraStateMachine:
         zone_type: ZoneType | None = None,
         details: dict[str, object] | None = None,
         blurred_frame_b64: str | None = None,
+        blurred_frames_b64: list[str] | None = None,
     ) -> TelemetryEvent:
         return TelemetryEvent(
             org_id=self.config.org_id,
@@ -114,6 +117,7 @@ class CameraStateMachine:
             zone_type=zone_type,
             details=details or {},
             blurred_frame_b64=blurred_frame_b64,
+            blurred_frames_b64=blurred_frames_b64 or [],
         )
 
     def _transition(
@@ -174,6 +178,8 @@ class CameraStateMachine:
         self._suspected_since_ms = None
         self._suspected_cluster_id = None
         self._suspected_frames_b64.clear()
+        self._suspected_frame_meta.clear()
+        self._last_suspected_capture_ms = 0
         return self._transition(CameraState.ACTIVE, timestamp_ms, f"incident_resolved:{resolution}")
 
     def should_poll_watch(self, now_ms: int) -> bool:
@@ -192,6 +198,8 @@ class CameraStateMachine:
         zones_by_track: Mapping[int, ZoneAssessment],
         timestamp_ms: int,
         blurred_frame_b64: str | None = None,
+        blurred_frame_meta: dict[str, object] | None = None,
+        pre_event_frames: Sequence[tuple[str, dict[str, object]]] | None = None,
         from_watch_poll: bool = False,
     ) -> list[TelemetryEvent]:
         """Advance state machine by one frame or WATCH snapshot observation."""
@@ -342,7 +350,45 @@ class CameraStateMachine:
             self._suspected_since_ms = timestamp_ms
             self._suspected_cluster_id = best_cluster.cluster_id
             self._suspected_vlm_checked = False
-            self._suspected_frames_b64 = [blurred_frame_b64] if blurred_frame_b64 else []
+            self._suspected_frames_b64 = []
+            self._suspected_frame_meta = []
+            self._last_suspected_capture_ms = timestamp_ms
+            if pre_event_frames:
+                for pre_b64, pre_meta in list(pre_event_frames)[-4:]:
+                    if pre_b64 and pre_b64 != blurred_frame_b64:
+                        self._suspected_frames_b64.append(pre_b64)
+                        self._suspected_frame_meta.append(dict(pre_meta))
+            if blurred_frame_b64:
+                trigger_phase = (
+                    "descent_detected" if best_tier == DownTier.FALL_EVENT else "on_floor"
+                )
+                trigger_caption = (
+                    f"Rapid descent detected in {self.config.room_name} "
+                    f"(torso {round(best_feat.torso_angle_deg)} deg)"
+                    if best_tier == DownTier.FALL_EVENT
+                    else f"Person low on floor in {self.config.room_name} "
+                    f"(torso {round(best_feat.torso_angle_deg)} deg)"
+                )
+                meta_entry: dict[str, object] = dict(blurred_frame_meta or {})
+                meta_entry.update(
+                    {
+                        "timestamp_ms": timestamp_ms,
+                        "phase": trigger_phase,
+                        "caption": trigger_caption,
+                        "camera_state": CameraState.DOWN_SUSPECTED.value,
+                        "down_tier": best_tier.value,
+                        "person_count": len(tracks),
+                        "torso_angle_deg": round(best_feat.torso_angle_deg, 1),
+                        "bbox": {
+                            "x1": round(best_track.bbox.x1, 4),
+                            "y1": round(best_track.bbox.y1, 4),
+                            "x2": round(best_track.bbox.x2, 4),
+                            "y2": round(best_track.bbox.y2, 4),
+                        },
+                    }
+                )
+                self._suspected_frames_b64.append(blurred_frame_b64)
+                self._suspected_frame_meta.append(meta_entry)
             self._recovery_upright_since_ms = None
 
             events.extend(
@@ -372,8 +418,37 @@ class CameraStateMachine:
 
         # 5. Evaluate ongoing DOWN_SUSPECTED -> INCIDENT or NEAR_MISS
         if self.state == CameraState.DOWN_SUSPECTED:
-            if blurred_frame_b64 and len(self._suspected_frames_b64) < 5:
+            if (
+                blurred_frame_b64
+                and len(self._suspected_frames_b64) < 11
+                and (timestamp_ms - self._last_suspected_capture_ms) >= 450
+            ):
+                self._last_suspected_capture_ms = timestamp_ms
+                obs_meta: dict[str, object] = dict(blurred_frame_meta or {})
+                obs_meta.setdefault("timestamp_ms", timestamp_ms)
+                obs_meta["phase"] = "on_floor"
+                obs_meta["camera_state"] = CameraState.DOWN_SUSPECTED.value
+                obs_meta["down_tier"] = self.active_down_tier.value
+                obs_meta["person_count"] = len(tracks)
+                if down_candidates:
+                    cand_tr, cand_ft = down_candidates[0][0], down_candidates[0][1]
+                    obs_meta["torso_angle_deg"] = round(cand_ft.torso_angle_deg, 1)
+                    obs_meta["caption"] = (
+                        f"Remaining on floor in {self.config.room_name} "
+                        f"({round(down_candidates[0][3].down_duration_sec(timestamp_ms), 1)}s)"
+                    )
+                    obs_meta["bbox"] = {
+                        "x1": round(cand_tr.bbox.x1, 4),
+                        "y1": round(cand_tr.bbox.y1, 4),
+                        "x2": round(cand_tr.bbox.x2, 4),
+                        "y2": round(cand_tr.bbox.y2, 4),
+                    }
+                else:
+                    obs_meta.setdefault(
+                        "caption", f"Monitoring recovery in {self.config.room_name}"
+                    )
                 self._suspected_frames_b64.append(blurred_frame_b64)
+                self._suspected_frame_meta.append(obs_meta)
 
             if not down_candidates and (any_upright or any_on_furniture or any_in_doorway):
                 if self._recovery_upright_since_ms is None:
@@ -384,6 +459,8 @@ class CameraStateMachine:
                     self.active_down_tier = DownTier.NONE
                     self._suspected_since_ms = None
                     self._suspected_cluster_id = None
+                    self._suspected_frames_b64.clear()
+                    self._suspected_frame_meta.clear()
                     events.append(
                         self._emit(
                             timestamp_ms=timestamp_ms,
@@ -421,7 +498,7 @@ class CameraStateMachine:
                         self._suspected_vlm_checked = True
                         verdict = self._vlm.verify(
                             home_id=self.config.home_id,
-                            blurred_jpeg_b64_frames=self._suspected_frames_b64,
+                            blurred_jpeg_b64_frames=self._suspected_frames_b64[-5:],
                             room_name=self.config.room_name,
                             down_tier=self.active_down_tier.value,
                         )
@@ -437,6 +514,8 @@ class CameraStateMachine:
                         self.active_down_tier = DownTier.NONE
                         self._suspected_since_ms = None
                         self._suspected_cluster_id = None
+                        self._suspected_frames_b64.clear()
+                        self._suspected_frame_meta.clear()
                         events.append(
                             self._emit(
                                 timestamp_ms=timestamp_ms,
@@ -454,6 +533,65 @@ class CameraStateMachine:
                         return events
 
                     best_track, best_feat, best_zone, best_cluster, _ = down_candidates[0]
+                    down_dur_sec = round(best_cluster.down_duration_sec(timestamp_ms), 2)
+                    final_frames = list(self._suspected_frames_b64)
+                    final_meta = [dict(m) for m in self._suspected_frame_meta]
+                    if blurred_frame_b64:
+                        conf_meta: dict[str, object] = dict(blurred_frame_meta or {})
+                        conf_meta.update(
+                            {
+                                "timestamp_ms": timestamp_ms,
+                                "phase": "alert_confirmed",
+                                "caption": (
+                                    f"Alert confirmed in {self.config.room_name}: "
+                                    f"person on floor for {down_dur_sec:.1f}s "
+                                    f"(torso {round(best_feat.torso_angle_deg)} deg)"
+                                ),
+                                "camera_state": CameraState.INCIDENT.value,
+                                "down_tier": self.active_down_tier.value,
+                                "person_count": len(tracks),
+                                "torso_angle_deg": round(best_feat.torso_angle_deg, 1),
+                                "bbox": {
+                                    "x1": round(best_track.bbox.x1, 4),
+                                    "y1": round(best_track.bbox.y1, 4),
+                                    "x2": round(best_track.bbox.x2, 4),
+                                    "y2": round(best_track.bbox.y2, 4),
+                                },
+                            }
+                        )
+                        if final_frames and final_frames[-1] == blurred_frame_b64 and final_meta:
+                            final_meta[-1] = conf_meta
+                        else:
+                            final_frames.append(blurred_frame_b64)
+                            final_meta.append(conf_meta)
+
+                    if final_meta:
+                        first_ts_raw = final_meta[0].get("timestamp_ms")
+                        first_ts = (
+                            int(first_ts_raw) if isinstance(first_ts_raw, int) else timestamp_ms
+                        )
+                        for m in final_meta:
+                            m_ts_raw = m.get("timestamp_ms")
+                            m_ts = int(m_ts_raw) if isinstance(m_ts_raw, int) else timestamp_ms
+                            m["offset_sec"] = round(max(0.0, (m_ts - first_ts) / 1000.0), 2)
+
+                    if self.active_down_tier == DownTier.FALL_EVENT:
+                        detection_summary = (
+                            f"Rapid downward collapse detected in {self.config.room_name} followed by "
+                            f"{down_dur_sec:.1f}s motionless on the floor "
+                            f"(torso angle {round(best_feat.torso_angle_deg)} deg)."
+                        )
+                    elif self.active_down_tier == DownTier.TIER1_OPEN_FLOOR:
+                        detection_summary = (
+                            f"Person detected horizontal on open floor in {self.config.room_name} "
+                            f"for {down_dur_sec:.1f}s with no furniture overlap."
+                        )
+                    else:
+                        detection_summary = (
+                            f"Person remained low on the floor in {self.config.room_name} "
+                            f"for {down_dur_sec:.1f}s without standing up."
+                        )
+
                     events.extend(
                         self._transition(CameraState.INCIDENT, timestamp_ms, "down_confirmed")
                     )
@@ -467,17 +605,18 @@ class CameraStateMachine:
                         zone_type=best_zone.primary_zone,
                         details={
                             "cluster_id": best_cluster.cluster_id,
-                            "down_duration_sec": round(
-                                best_cluster.down_duration_sec(timestamp_ms), 2
-                            ),
+                            "down_duration_sec": down_dur_sec,
                             "torso_angle_deg": round(best_feat.torso_angle_deg, 1),
                             "foreshortening_ratio": round(best_feat.torso_foreshortening_ratio, 3),
                             "request_preroll_clip": self.active_down_tier
                             == DownTier.TIER2_AMBIGUOUS,
                             "vlm_verdict": vlm_meta or None,
+                            "detection_summary": detection_summary,
+                            "frame_metadata": final_meta,
                         },
                         blurred_frame_b64=blurred_frame_b64
-                        or (self._suspected_frames_b64[-1] if self._suspected_frames_b64 else None),
+                        or (final_frames[-1] if final_frames else None),
+                        blurred_frames_b64=final_frames,
                     )
                     self.active_incident_id = incident_event.event_id
                     events.append(incident_event)
@@ -492,6 +631,16 @@ class CameraStateMachine:
                     timestamp_ms - self._recovery_upright_since_ms
                 ) / 1000.0 >= self._t.recovered_standing_sec:
                     self._stood_back_up_emitted = True
+                    rec_meta: dict[str, object] = dict(blurred_frame_meta or {})
+                    rec_meta.update(
+                        {
+                            "timestamp_ms": timestamp_ms,
+                            "phase": "stood_back_up",
+                            "caption": f"Movement update: person stood back up in {self.config.room_name}",
+                            "camera_state": CameraState.INCIDENT.value,
+                            "person_count": len(tracks),
+                        }
+                    )
                     events.append(
                         self._emit(
                             timestamp_ms=timestamp_ms,
@@ -502,6 +651,7 @@ class CameraStateMachine:
                             details={
                                 "incident_id": self.active_incident_id,
                                 "incident_remains_open": True,
+                                "frame_metadata": rec_meta,
                             },
                             blurred_frame_b64=blurred_frame_b64,
                         )
