@@ -60,8 +60,28 @@ This roadmap benchmarks HearthGuard against commercial Ring App Store elder-care
   - `BudgetedSceneHazardAnalyzer` enforcing explicit opt-in kill-switches (`vlm_enabled=False`, `scene_hazards_enabled=False` default until `docs/RING_UNKNOWNS.md` #9 Ring Partner Agreement verification) and monthly per-home budget caps
   - Backend `HAZARD_DETECTED` ingestion firing deduped `trip_hazard` and `kitchen_safety` alerts
 
-### Phase 3 — Commercialization, Multi-Vendor & B2B Scale
+### Core Video Pipeline Reliability & Alert Playback (Completed)
 
-- **Self-Serve Onboarding & Billing:** Guided 3-step Ring App Store wizard, Stripe Checkout / Customer Portal integration, and trial-to-paid conversion workflows.
-- **Multi-Home Provider & Agency Portal (`/v1/rpm/...`):** REST & webhook API delivering passive daily mobility, routine, night, and visit-safety insights to RPM/RTM care platforms and home-care agencies (strictly non-biometric).
-- **Multi-Vendor & Local Edge Hardware (ADR-005):** Guided LAN RTSP/ONVIF camera setup UI and zero-touch pre-provisioned local edge appliance pairing so families are never locked into a single camera ecosystem.
+- **End-to-End Ring Clip Acquisition & Video-Only Decoding (`packages/ring_client`, `apps/vision`):**
+  - 3-tier video acquisition chain: bounded video-only live RTSPS burst -> Ring recorded clip download (`POST /v1/devices/{id}/media/video/download`) decoded strictly video-only (`allowed_media_types="video"`, CA Penal Code §632) -> power-aware snapshot fallback.
+  - Expanded Ring webhook ingestion (`motion_detected`, `motion`, `person_detected`, `ding`, `recording_available`, `video_available`, `clip_ready`) plus default-on `HistoryEventPoller` and manual `POST /v1/homes/{home_id}/cameras/scan-clips` trigger.
+  - Monotonic timestamp normalization for recorded clips so delayed Ring clips are always analyzed by `VisionPipeline` without skipping fall detection.
+- **Durable Analyzed Video Chunk Ledger (`analyzed_media_chunks`, Alembic `0007`):**
+  - Every incoming Ring clip, RTSPS burst, snapshot, and live WebRTC capture is deduplicated via `external_chunk_key` and durably marked `ANALYZED` (with frames analyzed, person counts, average inference latency, final state, incident flag, and plain-English detection summary).
+  - Exposed via `GET /v1/homes/{home_id}/analyzed-chunks` and surfaced live in System Diagnostics (`/ingestion`).
+- **Multi-Frame Alert Capture & Animated Replay (`AlertFramePlayer`):**
+  - In-memory per-camera pre-event ring buffer captures face-blurred frames *before* a fall plus descent, floor confirmation, and stand-back-up keyframes (up to 16 frames, 30-day TTL, zero raw unblurred persistence) with per-frame phase, caption, timestamp, and normalized detection box metadata.
+  - Interactive `AlertFramePlayer` on `/incidents` and `/ack/[token]` with Play/Pause replay, `0.5x`/`1x`/`2x` speed selector, timeline scrubber, thumbnail filmstrip, keyboard shortcuts, and toggleable person detection box overlay.
+
+### Phase 3 — Commercialization, Multi-Vendor & B2B Scale (Completed — Core Onboarding, Fleet Portal & Multi-Vendor Registration)
+
+- **Guided 3-Step Home Setup Wizard (`/setup` + `POST /v1/homes/{home_id}/cameras/register`):**
+  - Step 1: Connect existing Ring cameras via OAuth OR register LAN RTSP / ONVIF and Local Edge Bridge cameras with strict video-only enforcement (zero vendor lock-in per ADR-005).
+  - Step 2: Room-by-room bed, couch, and doorway zone checklist linking directly to `/setup/zones`.
+  - Step 3: Family escalation ladder quick-add, household informed consent recording, and one-click safe Fall Alert Drill.
+- **Multi-Home Care Agency & Clinical RPM Fleet Portal (`/agency`):**
+  - Multi-home fleet overview pulling live status and `GET /v1/rpm/homes/{home_id}/mobility` metrics across every monitored residence, with 7d/28d window toggles, one-click JSON export, and copyable EHR/RPM API snippets.
+- **Whole-Home Plan & Camera Usage Metering (`/legal`):**
+  - Displays flat whole-home entitlement (`$14.99/mo`, up to 8 cameras), billing provider (`Ring App Store` / `Stripe`), and live connected-camera capacity meter.
+- **Next Up:** Live Stripe Checkout / Customer Portal webhooks and zero-touch local edge appliance hardware pairing.
+

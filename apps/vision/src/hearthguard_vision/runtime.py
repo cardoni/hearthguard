@@ -21,6 +21,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import cv2
 import httpx
@@ -33,6 +34,7 @@ from hearthguard_core.clock import Clock, SystemClock
 from hearthguard_core.config import CameraConfig, DetectionThresholds, HomeConfig
 from hearthguard_core.crypto import TokenCipher, TokenCryptoError
 from hearthguard_core.db.models import (
+    AnalyzedMediaChunkRow,
     CameraLiveFrameRow,
     CameraRow,
     DeadManHeartbeatRow,
@@ -72,6 +74,7 @@ from hearthguard_ring_client.transports import (
     HistoryEventPoller,
     PowerAwareSnapshotProvider,
     PyAvRtspsTransport,
+    decode_clip_bytes_video_only,
 )
 from hearthguard_vision.geometry import ZoneClassifier
 from hearthguard_vision.inference.base import (
@@ -660,6 +663,95 @@ class MultiHomeVisionRuntime:
 
         now_ms = self._clock.now_ms()
 
+        async def _try_download_ring_clip(tok: str, tok_ver: int) -> tuple[list[VideoFrame], float]:
+            """Download and strictly video-only decode a Ring recorded clip for this event window."""
+            start_raw = payload.get("start_timestamp_ms") or payload.get("timestamp")
+            end_raw = payload.get("end_timestamp_ms") or payload.get("end_timestamp")
+            start_ms = (
+                int(start_raw) if isinstance(start_raw, (int, float)) and start_raw > 0 else 0
+            )
+            end_ms = int(end_raw) if isinstance(end_raw, (int, float)) and end_raw > 0 else 0
+
+            if start_ms <= 0:
+                try:
+                    hist_events = await self._ring_client.get_history_events(tok, job.camera_id)
+                except Exception:
+                    hist_events = []
+                if hist_events:
+                    latest = hist_events[-1]
+                    start_ms = latest.timestamp_ms
+                    end_ms = latest.end_timestamp_ms or (latest.timestamp_ms + 12_000)
+
+            if start_ms <= 0:
+                start_ms = max(0, now_ms - 12_000)
+            if end_ms <= start_ms:
+                end_ms = start_ms + 12_000
+            # Bound clip window to 20s to protect CPU & egress COGS
+            end_ms = min(end_ms, start_ms + 20_000)
+
+            clip_bytes: bytes | None = None
+            try:
+                clip_bytes = await self._ring_client.download_clip(
+                    tok,
+                    job.camera_id,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    component_id=comp_id,
+                )
+            except RingUnauthorizedError:
+                refreshed_tok = await self._recover_ring_token_401(ring_account_id, tok_ver)
+                if refreshed_tok:
+                    with contextlib.suppress(Exception):
+                        clip_bytes = await self._ring_client.download_clip(
+                            refreshed_tok,
+                            job.camera_id,
+                            start_ms=start_ms,
+                            end_ms=end_ms,
+                            component_id=comp_id,
+                        )
+            except Exception as clip_exc:
+                logger.info(
+                    "vision_ring_clip_download_fallback",
+                    camera_id=job.camera_id,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    error=str(clip_exc),
+                )
+                return [], 0.0
+
+            if not clip_bytes:
+                return [], 0.0
+
+            try:
+                decoded_frames = await asyncio.to_thread(
+                    decode_clip_bytes_video_only,
+                    clip_bytes,
+                    camera_id=job.camera_id,
+                    home_id=job.home_id,
+                    org_id=cam_row.org_id,
+                    base_timestamp_ms=start_ms,
+                    target_fps=3.0,
+                    max_frames=24,
+                    provider=CameraProvider.RING_PARTNER,
+                )
+            except Exception as decode_exc:
+                logger.warning(
+                    "vision_ring_clip_decode_failed",
+                    camera_id=job.camera_id,
+                    bytes_len=len(clip_bytes),
+                    error=str(decode_exc),
+                )
+                return [], 0.0
+
+            egress_mb = round(len(clip_bytes) / (1024.0 * 1024.0), 4)
+            return decoded_frames, egress_mb
+
+        # 0. Dedicated Ring recorded clip analysis job (e.g. from webhook recording_available or history poller)
+        if job.job_type == "ring_clip":
+            clip_frames, clip_mb = await _try_download_ring_clip(access_token, token_ver)
+            if clip_frames:
+                return clip_frames, "ring_clip", clip_mb
+
         # 1. Primary path for motion_human: bounded video-only RTSPS burst (~3.5s @ 5fps)
         if job.job_type == "motion_human" and self._budget.acquire_stream(job.home_id):
             try:
@@ -697,7 +789,13 @@ class MultiHomeVisionRuntime:
             finally:
                 self._budget.release_stream(job.home_id)
 
-        # 2. Power-aware snapshot path (primary for snapshot_watch; automatic fallback for motion_human)
+        # 1b. Secondary path for motion_human when RTSPS unavailable: download & decode recorded Ring clip
+        if job.job_type == "motion_human" and cam_row.recording_access_enabled:
+            clip_frames, clip_mb = await _try_download_ring_clip(access_token, token_ver)
+            if clip_frames:
+                return clip_frames, "ring_clip", clip_mb
+
+        # 2. Power-aware snapshot path (primary for snapshot_watch; automatic fallback for motion_human/ring_clip)
         async def _multi_strategy_keyframe_probe(
             rtsps_url: str, tok: str, ts_ms: int
         ) -> VideoFrame | None:
@@ -830,11 +928,157 @@ class MultiHomeVisionRuntime:
         self.jobs_processed_total += 1
         return summary
 
+    @staticmethod
+    def _build_chunk_key(job: VisionJobRow, payload: dict[str, Any]) -> str:
+        event_id = str(payload.get("event_id") or payload.get("request_id") or "").strip()
+        if event_id:
+            return f"ring_clip:{job.camera_id}:{event_id}"[:192]
+        return f"job:{job.job_id}"[:192]
+
+    @staticmethod
+    def _summarize_chunk_detection(
+        *,
+        frames_analyzed: int,
+        frames_with_person: int,
+        max_persons: int,
+        final_state: str,
+        emitted: list[TelemetryEvent],
+        source_kind: str,
+        diag_note: str | None,
+    ) -> str:
+        if frames_analyzed <= 0:
+            return diag_note or f"No video frames available ({source_kind})."
+        inc_ev = next(
+            (e for e in emitted if e.event_type == TelemetryEventType.INCIDENT_TRIGGERED), None
+        )
+        if inc_ev is not None:
+            det_summary = str(inc_ev.details.get("detection_summary") or "").strip()
+            if det_summary:
+                return f"Analyzed {frames_analyzed} frames - {det_summary}"
+            return (
+                f"Analyzed {frames_analyzed} frames - Safety alert triggered "
+                f"({inc_ev.down_tier.value})."
+            )
+        near_miss = any(e.event_type == TelemetryEventType.NEAR_MISS for e in emitted)
+        if near_miss:
+            return (
+                f"Analyzed {frames_analyzed} frames - Possible slip/recovery detected "
+                f"(person stood back up; logged as near-miss)."
+            )
+        if frames_with_person > 0:
+            plural = "person" if max_persons == 1 else "people"
+            return (
+                f"Analyzed {frames_analyzed} frames - {max_persons} {plural} detected across "
+                f"{frames_with_person} frame(s); normal activity (state: {final_state})."
+            )
+        return f"Analyzed {frames_analyzed} frames - Empty room, no alerts (state: {final_state})."
+
+    async def _upsert_analyzed_chunk(
+        self,
+        *,
+        home_id: str,
+        camera_id: str,
+        job_id: str | None,
+        external_chunk_key: str,
+        source_kind: str,
+        status: str,
+        chunk_started_at_ms: int | None,
+        chunk_ended_at_ms: int | None,
+        frames_analyzed: int = 0,
+        frames_with_person: int = 0,
+        persons_detected_max: int = 0,
+        avg_inference_ms: float = 0.0,
+        final_camera_state: str = "IDLE",
+        incident_triggered: bool = False,
+        detection_summary: str = "",
+        events_list: list[str] | None = None,
+        error_message: str | None = None,
+        now_ms: int,
+        analyzed_at_ms: int | None = None,
+    ) -> None:
+        """Create or update a durable `analyzed_media_chunks` record."""
+        async with self._db.session() as session, session.begin():
+            if await session.get(HomeRow, home_id) is None:
+                return
+            existing = (
+                await session.execute(
+                    select(AnalyzedMediaChunkRow).where(
+                        AnalyzedMediaChunkRow.external_chunk_key == external_chunk_key
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                session.add(
+                    AnalyzedMediaChunkRow(
+                        chunk_id=str(uuid4()),
+                        home_id=home_id,
+                        camera_id=camera_id,
+                        job_id=job_id,
+                        external_chunk_key=external_chunk_key[:192],
+                        source_kind=source_kind[:32],
+                        status=status[:24],
+                        chunk_started_at_ms=chunk_started_at_ms,
+                        chunk_ended_at_ms=chunk_ended_at_ms,
+                        frames_analyzed=frames_analyzed,
+                        frames_with_person=frames_with_person,
+                        persons_detected_max=persons_detected_max,
+                        avg_inference_ms=round(avg_inference_ms, 2),
+                        final_camera_state=final_camera_state[:24],
+                        incident_triggered=incident_triggered,
+                        detection_summary=detection_summary,
+                        events_json=json.dumps(events_list or []),
+                        error_message=error_message,
+                        created_at_ms=now_ms,
+                        analyzed_at_ms=analyzed_at_ms,
+                    )
+                )
+            else:
+                existing.job_id = job_id or existing.job_id
+                existing.source_kind = source_kind[:32]
+                existing.status = status[:24]
+                if chunk_started_at_ms is not None:
+                    existing.chunk_started_at_ms = chunk_started_at_ms
+                if chunk_ended_at_ms is not None:
+                    existing.chunk_ended_at_ms = chunk_ended_at_ms
+                existing.frames_analyzed = frames_analyzed
+                existing.frames_with_person = frames_with_person
+                existing.persons_detected_max = persons_detected_max
+                existing.avg_inference_ms = round(avg_inference_ms, 2)
+                existing.final_camera_state = final_camera_state[:24]
+                existing.incident_triggered = incident_triggered
+                existing.detection_summary = detection_summary
+                existing.events_json = json.dumps(events_list or [])
+                existing.error_message = error_message
+                if analyzed_at_ms is not None:
+                    existing.analyzed_at_ms = analyzed_at_ms
+
     async def _execute_claimed_job(
         self, job: VisionJobRow
     ) -> tuple[ProcessedJobSummary, str | None]:
         pipeline = await self._sync_home_pipeline(job.home_id)
         payload: dict[str, Any] = json.loads(job.payload_json) if job.payload_json else {}
+        chunk_key = self._build_chunk_key(job, payload)
+        start_now_ms = self._clock.now_ms()
+        raw_start = payload.get("start_timestamp_ms") or payload.get("timestamp")
+        raw_end = payload.get("end_timestamp_ms") or payload.get("end_timestamp")
+        chunk_start_ms = (
+            int(raw_start)
+            if isinstance(raw_start, (int, float)) and raw_start > 0
+            else start_now_ms
+        )
+        chunk_end_ms = int(raw_end) if isinstance(raw_end, (int, float)) and raw_end > 0 else None
+
+        await self._upsert_analyzed_chunk(
+            home_id=job.home_id,
+            camera_id=job.camera_id,
+            job_id=job.job_id,
+            external_chunk_key=chunk_key,
+            source_kind=job.job_type,
+            status="ANALYZING",
+            chunk_started_at_ms=chunk_start_ms,
+            chunk_ended_at_ms=chunk_end_ms,
+            now_ms=start_now_ms,
+        )
 
         # Ensure camera is registered even if webhook arrived for a freshly added camera ID
         if job.camera_id not in pipeline.cameras:
@@ -852,72 +1096,113 @@ class MultiHomeVisionRuntime:
         source_kind = job.job_type
         egress_mb = 0.0
         diag_note: str | None = None
+        max_count = 0
+        frames_with_person = 0
 
-        if job.job_type == "synthetic_demo":
-            scenario = str(payload.get("scenario") or "walk_through")
-            base_ts = self._clock.now_ms()
-            emitted.extend(runtime.state_machine.on_motion_trigger(base_ts, "human"))
-            frames, drill_engine = build_synthetic_drill_sequence(
-                camera_id=job.camera_id,
-                home_id=job.home_id,
-                org_id=pipeline.home_config.org_id,
-                scenario=scenario,
-                base_ts_ms=base_ts,
-            )
-            source_kind = f"drill:{scenario}"
-            orig_engine = pipeline._engine
-            pipeline._engine = drill_engine
-            try:
-                overlay_b64, last_count, last_ms, total_ms, frame_events = self._run_frames_sync(
+        try:
+            if job.job_type == "synthetic_demo":
+                scenario = str(payload.get("scenario") or "walk_through")
+                base_ts = self._clock.now_ms()
+                emitted.extend(runtime.state_machine.on_motion_trigger(base_ts, "human"))
+                frames, drill_engine = build_synthetic_drill_sequence(
+                    camera_id=job.camera_id,
+                    home_id=job.home_id,
+                    org_id=pipeline.home_config.org_id,
+                    scenario=scenario,
+                    base_ts_ms=base_ts,
+                )
+                source_kind = f"drill:{scenario}"
+                orig_engine = pipeline._engine
+                pipeline._engine = drill_engine
+                try:
+                    (
+                        overlay_b64,
+                        last_count,
+                        max_count,
+                        frames_with_person,
+                        last_ms,
+                        total_ms,
+                        frame_events,
+                    ) = self._run_frames_sync(
+                        pipeline=pipeline,
+                        camera_id=job.camera_id,
+                        frames=frames,
+                        from_watch_poll=False,
+                    )
+                finally:
+                    pipeline._engine = orig_engine
+                emitted.extend(frame_events)
+            else:
+                if job.job_type in ("motion_human", "ring_clip"):
+                    ev_ts = int(
+                        payload.get("start_timestamp_ms")
+                        or payload.get("timestamp")
+                        or self._clock.now_ms()
+                    )
+                    emitted.extend(runtime.state_machine.on_motion_trigger(ev_ts, "human"))
+                frames, source_kind, egress_mb = await self._fetch_live_frames_for_job(job)
+                if not frames:
+                    if source_kind == "token_key_mismatch":
+                        diag_note = (
+                            "Cannot decrypt Ring OAuth token (token_key_mismatch). "
+                            "Set identical HEARTHGUARD_TOKEN_ENCRYPTION_KEYS on hearthguard-vision "
+                            "and hearthguard-backend (or re-link Ring if an ephemeral key was used)."
+                        )
+                    elif source_kind == "token_needs_reauth":
+                        diag_note = (
+                            "Ring account requires re-authentication (token_needs_reauth). "
+                            "Re-link your Ring account from the Ring app or Overview."
+                        )
+                    elif source_kind == "ring_account_missing":
+                        diag_note = (
+                            "Linked Ring account record was not found (ring_account_missing). "
+                            "Re-sync or re-link your Ring account."
+                        )
+                    elif source_kind == "unauthorized":
+                        diag_note = (
+                            "Ring rejected the access token (unauthorized). "
+                            "Re-link your Ring account or verify RING_CLIENT_ID/RING_CLIENT_SECRET."
+                        )
+                    else:
+                        diag_note = (
+                            f"No frame available from Ring ({source_kind}). "
+                            "Use 'Live Stream (WebRTC)' or trigger motion in front of the camera."
+                        )
+                (
+                    overlay_b64,
+                    last_count,
+                    max_count,
+                    frames_with_person,
+                    last_ms,
+                    total_ms,
+                    frame_events,
+                ) = await asyncio.to_thread(
+                    self._run_frames_sync,
                     pipeline=pipeline,
                     camera_id=job.camera_id,
                     frames=frames,
-                    from_watch_poll=False,
+                    from_watch_poll=(job.job_type == "snapshot_watch"),
+                    preview_only=(source_kind == "cached_snapshot"),
+                    normalize_clip_timestamps=(source_kind == "ring_clip"),
                 )
-            finally:
-                pipeline._engine = orig_engine
-            emitted.extend(frame_events)
-        else:
-            if job.job_type == "motion_human":
-                ev_ts = int(payload.get("timestamp") or self._clock.now_ms())
-                emitted.extend(runtime.state_machine.on_motion_trigger(ev_ts, "human"))
-            frames, source_kind, egress_mb = await self._fetch_live_frames_for_job(job)
-            if not frames:
-                if source_kind == "token_key_mismatch":
-                    diag_note = (
-                        "Cannot decrypt Ring OAuth token (token_key_mismatch). "
-                        "Set identical HEARTHGUARD_TOKEN_ENCRYPTION_KEYS on hearthguard-vision "
-                        "and hearthguard-backend (or re-link Ring if an ephemeral key was used)."
-                    )
-                elif source_kind == "token_needs_reauth":
-                    diag_note = (
-                        "Ring account requires re-authentication (token_needs_reauth). "
-                        "Re-link your Ring account from the Ring app or Overview."
-                    )
-                elif source_kind == "ring_account_missing":
-                    diag_note = (
-                        "Linked Ring account record was not found (ring_account_missing). "
-                        "Re-sync or re-link your Ring account."
-                    )
-                elif source_kind == "unauthorized":
-                    diag_note = (
-                        "Ring rejected the access token (unauthorized). "
-                        "Re-link your Ring account or verify RING_CLIENT_ID/RING_CLIENT_SECRET."
-                    )
-                else:
-                    diag_note = (
-                        f"No frame available from Ring ({source_kind}). "
-                        "Use 'Live Stream (WebRTC)' or trigger motion in front of the camera."
-                    )
-            overlay_b64, last_count, last_ms, total_ms, frame_events = await asyncio.to_thread(
-                self._run_frames_sync,
-                pipeline=pipeline,
+                emitted.extend(frame_events)
+        except Exception as exc:
+            err_now_ms = self._clock.now_ms()
+            await self._upsert_analyzed_chunk(
+                home_id=job.home_id,
                 camera_id=job.camera_id,
-                frames=frames,
-                from_watch_poll=(job.job_type == "snapshot_watch"),
-                preview_only=(source_kind == "cached_snapshot"),
+                job_id=job.job_id,
+                external_chunk_key=chunk_key,
+                source_kind=source_kind,
+                status="FAILED",
+                chunk_started_at_ms=chunk_start_ms,
+                chunk_ended_at_ms=chunk_end_ms,
+                error_message=str(exc)[:500],
+                detection_summary=f"Analysis failed: {exc}",
+                now_ms=err_now_ms,
+                analyzed_at_ms=err_now_ms,
             )
-            emitted.extend(frame_events)
+            raise
 
         now_ms = self._clock.now_ms()
         # Deliver ADR-005 telemetry (including INCIDENT_TRIGGERED) BEFORE persisting live overlay so
@@ -951,6 +1236,42 @@ class MultiHomeVisionRuntime:
                 overlay_jpeg_b64=overlay_b64,
                 now_ms=now_ms,
             )
+
+        chunk_status = "ANALYZED" if len(frames) > 0 else "NO_MEDIA"
+        avg_infer = (total_ms / len(frames)) if frames else 0.0
+        inc_triggered = any(e.event_type == TelemetryEventType.INCIDENT_TRIGGERED for e in emitted)
+        summary_text = self._summarize_chunk_detection(
+            frames_analyzed=len(frames),
+            frames_with_person=frames_with_person,
+            max_persons=max_count,
+            final_state=runtime.state_machine.state.value,
+            emitted=emitted,
+            source_kind=source_kind,
+            diag_note=diag_note,
+        )
+        await self._upsert_analyzed_chunk(
+            home_id=job.home_id,
+            camera_id=job.camera_id,
+            job_id=job.job_id,
+            external_chunk_key=chunk_key,
+            source_kind=source_kind,
+            status=chunk_status,
+            chunk_started_at_ms=frames[0].metadata.timestamp_ms if frames else chunk_start_ms,
+            chunk_ended_at_ms=frames[-1].metadata.timestamp_ms
+            if frames
+            else (chunk_end_ms or now_ms),
+            frames_analyzed=len(frames),
+            frames_with_person=frames_with_person,
+            persons_detected_max=max_count,
+            avg_inference_ms=avg_infer,
+            final_camera_state=runtime.state_machine.state.value,
+            incident_triggered=inc_triggered,
+            detection_summary=summary_text,
+            events_list=sorted({e.event_type.value for e in emitted}),
+            error_message=diag_note if chunk_status == "NO_MEDIA" else None,
+            now_ms=now_ms,
+            analyzed_at_ms=now_ms,
+        )
 
         # Schedule follow-up WATCH snapshot poll if camera settled into WATCH
         if job.job_type != "synthetic_demo" and runtime.state_machine.state == CameraState.WATCH:
@@ -1010,7 +1331,15 @@ class MultiHomeVisionRuntime:
                 has_audio=False,
             ),
         )
-        overlay_b64, person_count, infer_ms, total_ms, emitted = await asyncio.to_thread(
+        (
+            overlay_b64,
+            person_count,
+            max_count,
+            frames_with_person,
+            infer_ms,
+            total_ms,
+            emitted,
+        ) = await asyncio.to_thread(
             self._run_frames_sync,
             pipeline=pipeline,
             camera_id=camera_id,
@@ -1042,6 +1371,36 @@ class MultiHomeVisionRuntime:
                 overlay_jpeg_b64=overlay_b64,
                 now_ms=now_ms,
             )
+        await self._upsert_analyzed_chunk(
+            home_id=home_id,
+            camera_id=camera_id,
+            job_id=None,
+            external_chunk_key=f"live:{camera_id}:{now_ms}:{uuid4().hex[:6]}",
+            source_kind=source_kind,
+            status="ANALYZED",
+            chunk_started_at_ms=now_ms,
+            chunk_ended_at_ms=now_ms,
+            frames_analyzed=1,
+            frames_with_person=frames_with_person,
+            persons_detected_max=max_count,
+            avg_inference_ms=infer_ms,
+            final_camera_state=runtime.state_machine.state.value,
+            incident_triggered=any(
+                e.event_type == TelemetryEventType.INCIDENT_TRIGGERED for e in emitted
+            ),
+            detection_summary=self._summarize_chunk_detection(
+                frames_analyzed=1,
+                frames_with_person=frames_with_person,
+                max_persons=max_count,
+                final_state=runtime.state_machine.state.value,
+                emitted=emitted,
+                source_kind=source_kind,
+                diag_note=None,
+            ),
+            events_list=sorted({e.event_type.value for e in emitted}),
+            now_ms=now_ms,
+            analyzed_at_ms=now_ms,
+        )
         return {
             "camera_id": camera_id,
             "camera_state": runtime.state_machine.state.value,
@@ -1060,40 +1419,64 @@ class MultiHomeVisionRuntime:
         frames: list[VideoFrame],
         from_watch_poll: bool,
         preview_only: bool = False,
-    ) -> tuple[str | None, int, float, float, list[TelemetryEvent]]:
+        normalize_clip_timestamps: bool = False,
+    ) -> tuple[str | None, int, int, int, float, float, list[TelemetryEvent]]:
         from hearthguard_vision.pipeline import CameraPipelineResult
 
         runtime = pipeline.cameras[camera_id]
         emitted: list[TelemetryEvent] = []
         last_overlay_b64: str | None = None
         last_person_count = 0
+        max_person_count = 0
+        frames_with_person = 0
         last_infer_ms = 0.0
         total_infer_ms = 0.0
 
-        for idx, vf in enumerate(frames):
+        # For recorded Ring clips arriving slightly after a live snapshot, shift the entire clip
+        # forward minimally so exact inter-frame `dt` deltas are preserved and fall detection runs.
+        ts_shift_ms = 0
+        if normalize_clip_timestamps and frames:
             prev_ts = self._last_frame_ts_by_cam.get(camera_id, 0)
-            is_backward_ts = prev_ts > 0 and vf.metadata.timestamp_ms <= prev_ts
+            first_ts = frames[0].metadata.timestamp_ms
+            if prev_ts > 0 and first_ts <= prev_ts:
+                ts_shift_ms = (prev_ts - first_ts) + 100
+
+        for idx, vf in enumerate(frames):
+            eff_vf = vf
+            if ts_shift_ms > 0:
+                eff_vf = VideoFrame(
+                    image_bgr=vf.image_bgr,
+                    metadata=vf.metadata.model_copy(
+                        update={"timestamp_ms": vf.metadata.timestamp_ms + ts_shift_ms}
+                    ),
+                )
+            prev_ts = self._last_frame_ts_by_cam.get(camera_id, 0)
+            is_backward_ts = prev_ts > 0 and eff_vf.metadata.timestamp_ms <= prev_ts
             if preview_only or is_backward_ts:
-                inf = pipeline._engine.infer(vf.image_bgr, vf.metadata.timestamp_ms)
+                inf = pipeline._engine.infer(eff_vf.image_bgr, eff_vf.metadata.timestamp_ms)
                 res = CameraPipelineResult(
                     camera_id=camera_id,
-                    timestamp_ms=vf.metadata.timestamp_ms,
+                    timestamp_ms=eff_vf.metadata.timestamp_ms,
                     inference=inf,
                 )
                 last_person_count = len(inf.persons)
             else:
-                self._last_frame_ts_by_cam[camera_id] = vf.metadata.timestamp_ms
-                res = pipeline.process_frame(vf, from_watch_poll=from_watch_poll)
+                self._last_frame_ts_by_cam[camera_id] = eff_vf.metadata.timestamp_ms
+                res = pipeline.process_frame(eff_vf, from_watch_poll=from_watch_poll)
                 emitted.extend(res.events)
                 last_person_count = len(res.tracks)
+
+            if last_person_count > 0:
+                frames_with_person += 1
+                max_person_count = max(max_person_count, last_person_count)
 
             last_infer_ms = res.inference.inference_ms
             total_infer_ms += res.inference.inference_ms
             if idx == len(frames) - 1:
                 base_bgr = (
-                    blur_faces_standalone_bgr(vf.image_bgr)
+                    blur_faces_standalone_bgr(eff_vf.image_bgr)
                     if (not res.tracks and pipeline.home_config.blur_faces_default)
-                    else vf.image_bgr
+                    else eff_vf.image_bgr
                 )
                 overlay_bgr = render_pose_overlay_bgr(
                     base_bgr,
@@ -1105,7 +1488,15 @@ class MultiHomeVisionRuntime:
                 jpeg_bytes = encode_overlay_jpeg(overlay_bgr, quality=78)
                 last_overlay_b64 = base64.b64encode(jpeg_bytes).decode("ascii")
 
-        return last_overlay_b64, last_person_count, last_infer_ms, total_infer_ms, emitted
+        return (
+            last_overlay_b64,
+            last_person_count,
+            max_person_count,
+            frames_with_person,
+            last_infer_ms,
+            total_infer_ms,
+            emitted,
+        )
 
     async def _persist_live_overlay(
         self,
@@ -1314,25 +1705,32 @@ class MultiHomeVisionRuntime:
                 row.last_heartbeat_ms = now_ms
                 row.details_json = json.dumps(details)
 
-    async def poll_ring_history_once(self) -> int:
-        """Fallback poller for Ring `/v1/history/devices/{id}/events` if staging skips webhooks."""
-        enqueued = 0
+    async def poll_ring_history_once(
+        self,
+        *,
+        home_id: str | None = None,
+        lookback_ms: int = 1_800_000,
+    ) -> list[str]:
+        """Poll Ring `/v1/history/devices/{id}/events`, skip already-analyzed clips, and enqueue new clips.
+
+        Returns list of newly enqueued `job_id`s.
+        """
+        enqueued_job_ids: list[str] = []
         async with self._db.session() as session:
-            cam_rows = list(
-                (
-                    await session.execute(
-                        select(CameraRow, RingAccountRow)
-                        .join(
-                            RingAccountRow,
-                            CameraRow.ring_account_id == RingAccountRow.ring_account_id,
-                        )
-                        .where(
-                            RingAccountRow.auth_status == "ACTIVE",
-                            CameraRow.online_status == "online",
-                        )
-                    )
-                ).all()
+            stmt = (
+                select(CameraRow, RingAccountRow)
+                .join(
+                    RingAccountRow,
+                    CameraRow.ring_account_id == RingAccountRow.ring_account_id,
+                )
+                .where(
+                    RingAccountRow.auth_status == "ACTIVE",
+                    CameraRow.online_status == "online",
+                )
             )
+            if home_id is not None:
+                stmt = stmt.where(CameraRow.home_id == home_id)
+            cam_rows = list((await session.execute(stmt)).all())
 
         for cam, acct in cam_rows:
             try:
@@ -1363,26 +1761,43 @@ class MultiHomeVisionRuntime:
                 continue
 
             now_ms = self._clock.now_ms()
-            fresh_cutoff_ms = now_ms - 120_000
+            fresh_cutoff_ms = now_ms - lookback_ms
             async with self._db.session() as session, session.begin():
                 for trig in triggers:
-                    # Avoid cold-start flood of hours-old historical motion events
                     if trig.timestamp_ms < fresh_cutoff_ms:
                         continue
-                    accepted, _ = await self._queue.dedupe_and_enqueue_webhook(
+                    event_key = trig.event_id or trig.request_id
+                    chunk_key = f"ring_clip:{cam.camera_id}:{event_key}"[:192]
+                    already = (
+                        await session.execute(
+                            select(AnalyzedMediaChunkRow.chunk_id).where(
+                                AnalyzedMediaChunkRow.external_chunk_key == chunk_key,
+                                AnalyzedMediaChunkRow.status == "ANALYZED",
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if already is not None:
+                        continue
+                    accepted, job_id = await self._queue.dedupe_and_enqueue_webhook(
                         session,
                         request_id=trig.request_id,
                         provider="ring_history_poll",
-                        event_type="motion_detected",
+                        event_type="recording_available",
                         camera_id=cam.camera_id,
                         home_id=cam.home_id,
-                        job_type="motion_human",
-                        payload={"timestamp": trig.timestamp_ms, "sub_type": "human"},
+                        job_type="ring_clip",
+                        payload={
+                            "event_id": event_key,
+                            "timestamp": trig.timestamp_ms,
+                            "start_timestamp_ms": trig.timestamp_ms,
+                            "end_timestamp_ms": trig.end_timestamp_ms,
+                            "sub_type": "human",
+                        },
                         now_ms=now_ms,
                     )
-                    if accepted:
-                        enqueued += 1
-        return enqueued
+                    if accepted and job_id is not None:
+                        enqueued_job_ids.append(job_id)
+        return enqueued_job_ids
 
     async def run_forever(
         self,
@@ -1390,10 +1805,10 @@ class MultiHomeVisionRuntime:
         stop_event: asyncio.Event,
         poll_interval_sec: float = 0.5,
         heartbeat_interval_sec: float = 25.0,
-        enable_history_poller: bool = False,
+        enable_history_poller: bool = True,
         history_poll_interval_sec: float = 20.0,
     ) -> None:
-        """Run queue consumer + heartbeat + optional Ring history poller until `stop_event`."""
+        """Run queue consumer + heartbeat + Ring history clip poller until `stop_event`."""
         await self.record_heartbeat()
         last_hb = self._clock.now_ms()
         last_hist = self._clock.now_ms()
@@ -1610,12 +2025,8 @@ async def _async_daemon_main() -> None:
         "yes",
         "on",
     }
-    enable_hist = os.environ.get("HEARTHGUARD_ENABLE_HISTORY_POLLER", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    raw_hist_env = os.environ.get("HEARTHGUARD_ENABLE_HISTORY_POLLER", "true").strip().lower()
+    enable_hist = raw_hist_env not in {"0", "false", "no", "off"}
 
     runtime = MultiHomeVisionRuntime(
         db=db,

@@ -21,7 +21,9 @@ const APP_NAV_ITEMS: { href: string; label: string; shortLabel: string; id: stri
   { href: "/trends", label: "Trends", shortLabel: "Trends", id: "nav-trends" },
   { href: "/incidents", label: "Alerts", shortLabel: "Alerts", id: "nav-incidents" },
   { href: "/care", label: "Care & Rules", shortLabel: "Care", id: "nav-care" },
+  { href: "/setup", label: "Setup", shortLabel: "Setup", id: "nav-setup" },
   { href: "/setup/zones", label: "Rooms & Zones", shortLabel: "Zones", id: "nav-zones" },
+  { href: "/agency", label: "Fleet", shortLabel: "Fleet", id: "nav-agency" },
   { href: "/legal", label: "Privacy", shortLabel: "Privacy", id: "nav-legal" },
 ];
 

@@ -68,6 +68,7 @@ from hearthguard_core.config import DetectionThresholds
 from hearthguard_core.crypto import TokenCipher, TokenCryptoError, generate_encryption_key_b64
 from hearthguard_core.db.models import (
     ActivityAlertRow,
+    AnalyzedMediaChunkRow,
     CameraLiveFrameRow,
     CameraRow,
     CaregiverScheduleRow,
@@ -250,6 +251,13 @@ class HomePreferencesUpdateRequest(BaseModel):
 
 class AskHearthGuardRequest(BaseModel):
     question: str = Field(min_length=2, max_length=400)
+
+
+class CameraRegisterRequest(BaseModel):
+    camera_id: str | None = Field(default=None, max_length=128)
+    room_name: str = Field(min_length=1, max_length=128)
+    provider: Literal["lan_rtsp", "edge_device", "replay_file"] = "lan_rtsp"
+    power_source: Literal["wired", "battery", "unknown"] = "wired"
 
 
 @dataclass
@@ -879,6 +887,7 @@ def create_app(
         last_esc_ms = 0
         last_beat_ms = 0
         last_rules_ms = 0
+        last_hist_poll_ms = 0
         while not stop_ev.is_set():
             now_ms = active_clock.now_ms()
             try:
@@ -906,6 +915,10 @@ def create_app(
                 if not vision_worker_fresh:
                     rt = _get_embedded_vision()
                     await rt.process_one_job(max_created_at_ms=now_ms - 5_000)
+                    if now_ms - last_hist_poll_ms >= 60_000:
+                        with contextlib.suppress(Exception):
+                            await rt.poll_ring_history_once()
+                        last_hist_poll_ms = now_ms
             except Exception as exc:
                 logger.warning("backend_maintenance_tick_error", error=str(exc))
 
@@ -1017,12 +1030,27 @@ def create_app(
         now_ms = active_clock.now_ms()
 
         job_type: str | None = None
-        if (
-            event_type in ("motion_detected", "motion")
-            and sub_type in ("human", "motion", "")
-            and camera_id is not None
-        ):
-            job_type = "motion_human"
+        if camera_id is not None:
+            if event_type in ("recording_available", "video_available", "clip_ready"):
+                job_type = "ring_clip"
+            elif event_type in (
+                "motion_detected",
+                "motion",
+                "person_detected",
+                "ding",
+            ) and sub_type in ("human", "motion", ""):
+                job_type = "motion_human"
+
+        job_payload: dict[str, Any] = dict(payload)
+        if parsed_wh.event_id:
+            job_payload["event_id"] = parsed_wh.event_id
+        elif req_id:
+            job_payload["request_id"] = req_id
+        if parsed_wh.timestamp_ms is not None:
+            job_payload.setdefault("timestamp", parsed_wh.timestamp_ms)
+            job_payload.setdefault("start_timestamp_ms", parsed_wh.timestamp_ms)
+        if parsed_wh.end_timestamp_ms is not None:
+            job_payload.setdefault("end_timestamp_ms", parsed_wh.end_timestamp_ms)
 
         entitlement_blocked = False
         async with active_db.session() as session, session.begin():
@@ -1054,7 +1082,7 @@ def create_app(
                     camera_id=camera_id,
                     home_id=home_id,
                     job_type=job_type,
-                    payload=payload,
+                    payload=job_payload,
                     now_ms=now_ms,
                 )
                 if not accepted:
@@ -1067,7 +1095,7 @@ def create_app(
                         home_id=home_id,
                         camera_id=camera_id,
                         job_type=job_type,
-                        payload=payload,
+                        payload=job_payload,
                         now_ms=now_ms,
                     )
 
@@ -2015,6 +2043,7 @@ def create_app(
                     "ack_action": r.ack_action,
                     "acked_by": r.acked_by,
                     "acked_channel": r.acked_channel,
+                    "frame_count": len(json.loads(r.blurred_frames_json or "[]")),
                     "created_at_ms": r.created_at_ms,
                 }
                 for r in rows
@@ -2125,6 +2154,8 @@ def create_app(
             "acked_channel": view.acked_channel,
             "acked_at_ms": view.acked_at_ms,
             "blurred_frames_b64": view.blurred_frames_b64,
+            "frame_metadata": view.frame_metadata,
+            "detection_summary": view.detection_summary,
             "created_at_ms": view.created_at_ms,
             "disclaimer": view.disclaimer,
             "viewer_contact_name": claims.contact_name,
@@ -2888,6 +2919,32 @@ def create_app(
                 ).scalars()
             )
 
+            recent_chunks = list(
+                (
+                    await session.execute(
+                        select(AnalyzedMediaChunkRow)
+                        .where(AnalyzedMediaChunkRow.home_id == home_id)
+                        .order_by(AnalyzedMediaChunkRow.created_at_ms.desc())
+                        .limit(30)
+                    )
+                ).scalars()
+            )
+            chunk_counts_raw = (
+                await session.execute(
+                    select(AnalyzedMediaChunkRow.status, func.count())
+                    .where(AnalyzedMediaChunkRow.home_id == home_id)
+                    .group_by(AnalyzedMediaChunkRow.status)
+                )
+            ).all()
+            analyzed_chunk_counts: dict[str, int] = {
+                "ANALYZED": 0,
+                "ANALYZING": 0,
+                "NO_MEDIA": 0,
+                "FAILED": 0,
+            }
+            for ch_status, ch_cnt in chunk_counts_raw:
+                analyzed_chunk_counts[str(ch_status)] = int(ch_cnt)
+
             heartbeats = list((await session.execute(select(DeadManHeartbeatRow))).scalars())
             open_incident_cams = set(
                 (
@@ -2991,6 +3048,31 @@ def create_app(
                 "backend": _worker_summary("hearthguard-backend"),
             },
             "queue_counts": queue_counts,
+            "analyzed_chunk_counts": analyzed_chunk_counts,
+            "recent_analyzed_chunks": [
+                {
+                    "chunk_id": ch.chunk_id,
+                    "camera_id": ch.camera_id,
+                    "job_id": ch.job_id,
+                    "external_chunk_key": ch.external_chunk_key,
+                    "source_kind": ch.source_kind,
+                    "status": ch.status,
+                    "chunk_started_at_ms": ch.chunk_started_at_ms,
+                    "chunk_ended_at_ms": ch.chunk_ended_at_ms,
+                    "frames_analyzed": ch.frames_analyzed,
+                    "frames_with_person": ch.frames_with_person,
+                    "persons_detected_max": ch.persons_detected_max,
+                    "avg_inference_ms": ch.avg_inference_ms,
+                    "final_camera_state": ch.final_camera_state,
+                    "incident_triggered": ch.incident_triggered,
+                    "detection_summary": ch.detection_summary,
+                    "events": json.loads(ch.events_json or "[]"),
+                    "error_message": ch.error_message,
+                    "created_at_ms": ch.created_at_ms,
+                    "analyzed_at_ms": ch.analyzed_at_ms,
+                }
+                for ch in recent_chunks
+            ],
             "recent_jobs": [
                 {
                     "job_id": j.job_id,
@@ -3033,6 +3115,153 @@ def create_app(
                 }
                 for t in recent_tel
             ],
+        }
+
+    @app.get("/v1/homes/{home_id}/analyzed-chunks", dependencies=[Depends(require_home_read)])
+    async def list_home_analyzed_chunks(
+        home_id: str,
+        limit: int = Query(default=40, ge=1, le=200),
+        camera_id: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        """Return durable ledger of analyzed video chunks/clips for `home_id`."""
+        await _ensure_schema()
+        async with active_db.session() as session:
+            stmt = select(AnalyzedMediaChunkRow).where(AnalyzedMediaChunkRow.home_id == home_id)
+            if camera_id:
+                stmt = stmt.where(AnalyzedMediaChunkRow.camera_id == camera_id)
+            rows = list(
+                (
+                    await session.execute(
+                        stmt.order_by(AnalyzedMediaChunkRow.created_at_ms.desc()).limit(limit)
+                    )
+                ).scalars()
+            )
+        return {
+            "home_id": home_id,
+            "chunks": [
+                {
+                    "chunk_id": ch.chunk_id,
+                    "camera_id": ch.camera_id,
+                    "job_id": ch.job_id,
+                    "external_chunk_key": ch.external_chunk_key,
+                    "source_kind": ch.source_kind,
+                    "status": ch.status,
+                    "chunk_started_at_ms": ch.chunk_started_at_ms,
+                    "chunk_ended_at_ms": ch.chunk_ended_at_ms,
+                    "frames_analyzed": ch.frames_analyzed,
+                    "frames_with_person": ch.frames_with_person,
+                    "persons_detected_max": ch.persons_detected_max,
+                    "avg_inference_ms": ch.avg_inference_ms,
+                    "final_camera_state": ch.final_camera_state,
+                    "incident_triggered": ch.incident_triggered,
+                    "detection_summary": ch.detection_summary,
+                    "events": json.loads(ch.events_json or "[]"),
+                    "error_message": ch.error_message,
+                    "created_at_ms": ch.created_at_ms,
+                    "analyzed_at_ms": ch.analyzed_at_ms,
+                }
+                for ch in rows
+            ],
+        }
+
+    @app.post("/v1/homes/{home_id}/cameras/scan-clips", dependencies=[Depends(require_home_write)])
+    async def scan_home_ring_clips(home_id: str) -> dict[str, Any]:
+        """Poll Ring history for new unanalyzed video clips, analyze them, and mark them ANALYZED."""
+        await _ensure_schema()
+        rt = _get_embedded_vision()
+        new_job_ids: list[str] = await rt.poll_ring_history_once(
+            home_id=home_id,
+            lookback_ms=3_600_000,
+        )
+        outcomes: list[dict[str, Any]] = []
+        for jid in new_job_ids[:10]:
+            outcome = await _await_or_execute_job(jid)
+            outcomes.append(outcome)
+        return {
+            "home_id": home_id,
+            "new_clips_found": len(new_job_ids),
+            "processed_jobs": outcomes,
+        }
+
+    @app.post(
+        "/v1/homes/{home_id}/cameras/register",
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_home_write)],
+    )
+    async def register_home_camera(home_id: str, body: CameraRegisterRequest) -> dict[str, Any]:
+        """Register a non-Ring LAN RTSP / ONVIF or Local Edge Bridge camera (ADR-005 vendor-agnostic)."""
+        await _ensure_schema()
+        now_ms = active_clock.now_ms()
+        decision = await billing_service.check_home_entitlement(home_id)
+        async with active_db.session() as session, session.begin():
+            home = await session.get(HomeRow, home_id)
+            if home is None:
+                home = HomeRow(
+                    home_id=home_id,
+                    display_name=home_id,
+                    created_at_ms=now_ms,
+                    updated_at_ms=now_ms,
+                )
+                session.add(home)
+                await session.flush()
+
+            existing_count = int(
+                (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(CameraRow)
+                        .where(CameraRow.home_id == home_id)
+                    )
+                ).scalar_one()
+            )
+            slug = "".join(ch if ch.isalnum() else "_" for ch in body.room_name.lower()).strip("_")[
+                :24
+            ]
+            cam_id = (
+                body.camera_id or ""
+            ).strip() or f"cam_{body.provider}_{slug or 'room'}_{uuid4().hex[:6]}"
+            existing = await session.get(CameraRow, cam_id)
+            if existing is None:
+                if existing_count >= decision.max_cameras:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail=f"Camera limit reached ({decision.max_cameras} cameras max for current plan).",
+                    )
+                cam = CameraRow(
+                    camera_id=cam_id,
+                    home_id=home_id,
+                    org_id=home.org_id,
+                    room_name=body.room_name.strip(),
+                    provider=body.provider,
+                    power_source=body.power_source,
+                    online_status="online",
+                    has_active_plan=True,
+                    motion_events_enabled=True,
+                    recording_access_enabled=True,
+                    last_seen_at_ms=now_ms,
+                    created_at_ms=now_ms,
+                    updated_at_ms=now_ms,
+                )
+                session.add(cam)
+            else:
+                if existing.home_id != home_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Camera ID belongs to another home",
+                    )
+                existing.room_name = body.room_name.strip()
+                existing.provider = body.provider
+                existing.power_source = body.power_source
+                existing.updated_at_ms = now_ms
+
+        return {
+            "camera_id": cam_id,
+            "home_id": home_id,
+            "room_name": body.room_name.strip(),
+            "provider": body.provider,
+            "power_source": body.power_source,
+            "online_status": "online",
+            "video_only_enforced": True,
         }
 
     async def _await_or_execute_job(job_id: str) -> dict[str, Any]:
@@ -3393,6 +3622,8 @@ def create_app(
             "acked_channel": view.acked_channel,
             "acked_at_ms": view.acked_at_ms,
             "blurred_frames_b64": view.blurred_frames_b64,
+            "frame_metadata": view.frame_metadata,
+            "detection_summary": view.detection_summary,
             "created_at_ms": view.created_at_ms,
             "disclaimer": view.disclaimer,
             "viewer_contact_name": principal.label,
