@@ -1006,6 +1006,9 @@ export interface HomePreferences {
   night_restlessness_enabled: boolean;
   caregiver_schedule_alerts_enabled: boolean;
   daily_digest_enabled: boolean;
+  mobility_tracking_enabled: boolean;
+  scene_hazards_enabled: boolean;
+  vlm_ask_enabled: boolean;
 }
 
 export interface OvernightTripItem {
@@ -1072,6 +1075,24 @@ export interface TrendDailyPoint {
   near_misses: number;
   incidents: number;
   visits: number;
+  avg_gait_speed_m_s: number | null;
+  cadence_spm: number | null;
+  sit_to_stand_count: number;
+  sit_to_stand_avg_sec: number | null;
+  support_leaning_count: number;
+  active_minutes: number;
+}
+
+export interface MobilitySummaryView {
+  avg_gait_speed_m_s: number | null;
+  recent_gait_speed_m_s: number | null;
+  baseline_gait_speed_m_s: number | null;
+  gait_change_pct: number;
+  avg_cadence_spm: number | null;
+  total_sit_to_stand: number;
+  avg_sit_to_stand_sec: number | null;
+  total_support_leaning: number;
+  avg_active_minutes_per_day: number;
 }
 
 export interface TrendObservationItem {
@@ -1098,6 +1119,10 @@ export interface DoctorSummaryView {
     incident_count: number;
     near_miss_count: number;
     caregiver_visit_count: number;
+    avg_gait_speed_m_s?: number | null;
+    total_sit_to_stand?: number;
+    avg_sit_to_stand_sec?: number | null;
+    total_support_leaning?: number;
   };
   recent_notable_events: { date: string; kind: string; summary: string }[];
   disclaimer: string;
@@ -1108,6 +1133,7 @@ export interface HomeTrendsView {
   display_name: string;
   days: number;
   daily_points: TrendDailyPoint[];
+  mobility_summary?: MobilitySummaryView;
   observations: TrendObservationItem[];
   doctor_summary: DoctorSummaryView;
 }

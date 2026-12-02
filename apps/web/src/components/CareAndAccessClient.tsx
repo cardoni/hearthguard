@@ -161,6 +161,9 @@ export function CareAndAccessClient() {
           night_restlessness_enabled: next.night_restlessness_enabled,
           caregiver_schedule_alerts_enabled: next.caregiver_schedule_alerts_enabled,
           daily_digest_enabled: next.daily_digest_enabled,
+          mobility_tracking_enabled: next.mobility_tracking_enabled,
+          scene_hazards_enabled: next.scene_hazards_enabled,
+          vlm_ask_enabled: next.vlm_ask_enabled,
           incident_retention_days: next.incident_retention_days,
         },
         accessToken
@@ -391,6 +394,28 @@ export function CareAndAccessClient() {
                 disabled={!canWrite || savingPrefs}
                 onToggle={() =>
                   void handleSavePrefs({ daily_digest_enabled: !prefs.daily_digest_enabled })
+                }
+              />
+              <ToggleRow
+                id="pref-mobility"
+                title="Passive pose mobility trends (CPU, zero biometrics)"
+                description="Track walking pace proxy, chair-rise transitions, and cautious support/leaning moments for Trends & Doctor's Summary."
+                checked={prefs.mobility_tracking_enabled}
+                disabled={!canWrite || savingPrefs}
+                onToggle={() =>
+                  void handleSavePrefs({
+                    mobility_tracking_enabled: !prefs.mobility_tracking_enabled,
+                  })
+                }
+              />
+              <ToggleRow
+                id="pref-scene-hazards"
+                title="Opt-in trip-hazard & kitchen checks (face-blurred)"
+                description="Off by default for zero external video egress. Requires VLM opt-in and respects monthly budget caps."
+                checked={prefs.scene_hazards_enabled}
+                disabled={!canWrite || savingPrefs}
+                onToggle={() =>
+                  void handleSavePrefs({ scene_hazards_enabled: !prefs.scene_hazards_enabled })
                 }
               />
             </div>

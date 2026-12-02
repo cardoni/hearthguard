@@ -242,6 +242,9 @@ class HomePreferencesUpdateRequest(BaseModel):
     night_restlessness_enabled: bool | None = None
     caregiver_schedule_alerts_enabled: bool | None = None
     daily_digest_enabled: bool | None = None
+    mobility_tracking_enabled: bool | None = None
+    scene_hazards_enabled: bool | None = None
+    vlm_ask_enabled: bool | None = None
     incident_retention_days: int | None = Field(default=None, ge=7, le=90)
 
 
@@ -3521,6 +3524,9 @@ def create_app(
             "night_restlessness_enabled": thresholds.night_restlessness_enabled,
             "caregiver_schedule_alerts_enabled": thresholds.caregiver_schedule_alerts_enabled,
             "daily_digest_enabled": thresholds.daily_digest_enabled,
+            "mobility_tracking_enabled": thresholds.mobility_tracking_enabled,
+            "scene_hazards_enabled": thresholds.scene_hazards_enabled,
+            "vlm_ask_enabled": thresholds.vlm_ask_enabled,
         }
 
     @app.get("/v1/homes/{home_id}/preferences", dependencies=[Depends(require_home_read)])
@@ -3578,6 +3584,18 @@ def create_app(
     ) -> dict[str, Any]:
         await _ensure_schema()
         result = await insights_service.get_trends(home_id, days=days)
+        if result is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Home not found")
+        return result
+
+    @app.get("/v1/rpm/homes/{home_id}/mobility", dependencies=[Depends(require_home_read)])
+    async def get_rpm_home_mobility(
+        home_id: str,
+        days: int = Query(default=28, ge=7, le=90),
+    ) -> dict[str, Any]:
+        """B2B RPM/RTM passive pose mobility & routine API (zero biometrics, zero audio)."""
+        await _ensure_schema()
+        result = await insights_service.get_rpm_mobility(home_id, days=days)
         if result is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Home not found")
         return result

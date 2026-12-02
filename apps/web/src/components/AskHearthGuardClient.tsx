@@ -9,8 +9,9 @@ const SUGGESTED_QUESTIONS = [
   "How was last night?",
   "Was the caregiver here today?",
   "Has activity started this morning?",
+  "How has their walking pace been?",
+  "Any trip hazards or safety notes?",
   "Anything flagged this week?",
-  "Which rooms have been active today?",
   "Did they eat lunch?",
 ];
 

@@ -78,8 +78,14 @@ class DetectionThresholds(BaseModel):
     caregiver_schedule_alerts_enabled: bool = True
     daily_digest_enabled: bool = True
 
-    # Optional VLM second opinion (disabled by default until Partner Agreement verified)
+    # Phase 2 passive pose mobility (CPU-only, zero video egress)
+    mobility_tracking_enabled: bool = True
+    mobility_reference_height_m: float = Field(default=1.65, ge=1.2, le=2.1)
+
+    # Optional VLM second opinion & scene hazards (disabled by default until Partner Agreement verified)
     vlm_enabled: bool = False
+    scene_hazards_enabled: bool = False
+    vlm_ask_enabled: bool = False
     vlm_monthly_cap_per_home: int = Field(default=30, ge=0, le=500)
 
 

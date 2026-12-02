@@ -33,7 +33,7 @@ This roadmap benchmarks HearthGuard against commercial Ring App Store elder-care
 
 ## Phased Roadmap
 
-### Phase 1 — Commercial-Grade UI Overhaul & High-Impact Family Features (In Progress)
+### Phase 1 — Commercial-Grade UI Overhaul & High-Impact Family Features (Completed)
 
 - **Warm Hearth Daylight Design System:** Editorial warmth (`Fraunces` + `Plus Jakarta Sans`, warm linen/ivory/terracotta/sage palette matching HearthGuard's brand mark, optional Calm Night Mode, WCAG 2.2 AA+ contrast, 48px+ touch targets, mobile bottom navigation).
 - **Commercial Public Website:** Flagship landing page (`/`), interactive "5 Ring motion pings vs. 1 HearthGuard story" comparison, interactive Ask HearthGuard & Daily Story previews, `/features`, `/privacy`, `/pricing` (with interactive whole-home savings calculator), and `/providers` (RPM/RTM & Home-Care Agency showcase).
@@ -44,18 +44,21 @@ This roadmap benchmarks HearthGuard against commercial Ring App Store elder-care
 - **Alerts That Matter (`GET/PUT /v1/homes/{home_id}/preferences` + `/care`):** Per-category alert toggles, morning deadline, waking quiet hours, night window, restlessness threshold, bathroom dwell threshold, and customizable daily summary delivery hour.
 - **Clean Separation of System Diagnostics (`/ingestion`):** Live WebRTC WHEP, Ring OAuth/sync, synthetic drills, Postgres queue, ADR-005 telemetry, and monthly COGS cleanly organized for operators/admins without cluttering the family experience.
 
-### Phase 2 — Proactive Pre-Fall & Passive Mobility Intelligence
+### Phase 2 — Proactive Pre-Fall & Passive Mobility Intelligence (Completed — Core Engine, API & UI)
 
-- **CPU Pose-Derived Mobility Wellness Metrics (`apps/vision`):**
-  - Ground-plane calibrated walking speed proxy (m/s)
-  - Cadence & stride consistency trends
-  - Sit-to-stand transition counts and chair-rise duration
+- **CPU Pose-Derived Mobility Wellness Metrics (`apps/vision/src/hearthguard_vision/mobility.py`):**
+  - Ground-plane calibrated walking speed proxy (m/s) & cadence proxy (steps/min)
+  - Sit-to-stand transition counts and chair-rise duration (seconds)
   - Active minutes vs. sedentary time per day
-  - Leaning / furniture-support instability proxy ("getting around looks harder")
-- **Optional Opt-In Face-Blurred Scene Intelligence (Gated on `docs/RING_UNKNOWNS.md` #9):**
-  - **Possible Trip-Hazard Alerts:** Obstacles, boxes, cords, or turned-up rugs left in usual walking paths.
-  - **Kitchen Safety Awareness:** Unattended burner/stove check after exiting the kitchen zone.
-  - **Visual Scene Ask HearthGuard:** Optional face-blurred VLM answers for visual questions ("Did they prepare lunch?", "Is the stove off?") behind an explicit per-home opt-in, global kill-switch (`vlm_enabled`), and strict monthly budget cap.
+  - Leaning / furniture-support instability proxy ("reaching or leaning for support")
+  - Emits `MOBILITY_SNAPSHOT` ADR-005 telemetry events with zero extra neural-network inference and zero biometrics
+- **Trends, Ask & B2B RPM Mobility Integration:**
+  - Walking speed SVG chart, chair-rise & support-leaning KPIs in `/trends` and the printable 8-Week Doctor's-Visit Summary
+  - Mobility & trip-hazard Q&A intents in **Ask HearthGuard**
+  - Structured `GET /v1/rpm/homes/{home_id}/mobility` API endpoint for RPM/RTM care platforms
+- **Optional Opt-In Face-Blurred Scene Hazard Architecture (`apps/vision/src/hearthguard_vision/inference/scene_vlm.py`):**
+  - `BudgetedSceneHazardAnalyzer` enforcing explicit opt-in kill-switches (`vlm_enabled=False`, `scene_hazards_enabled=False` default until `docs/RING_UNKNOWNS.md` #9 Ring Partner Agreement verification) and monthly per-home budget caps
+  - Backend `HAZARD_DETECTED` ingestion firing deduped `trip_hazard` and `kitchen_safety` alerts
 
 ### Phase 3 — Commercialization, Multi-Vendor & B2B Scale
 

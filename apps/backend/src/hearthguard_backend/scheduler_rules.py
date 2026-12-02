@@ -256,6 +256,34 @@ class RoutineRuleEngine:
 
             st.updated_at_ms = ts_ms
 
+        if event.event_type == TelemetryEventType.HAZARD_DETECTED:
+            hazard_kind = str(event.details.get("hazard_type") or "trip_hazard")
+            summary = str(
+                event.details.get("summary")
+                or (
+                    f"The stove may have been left unattended in the {event.room_name}."
+                    if hazard_kind == "kitchen_stove"
+                    else f"Possible obstacle noticed in usual walking path ({event.room_name})."
+                )
+            )
+            rule_name = "kitchen_safety" if hazard_kind == "kitchen_stove" else "trip_hazard"
+            al = await self._emit_deduped_alert(
+                home_id=event.home_id,
+                rule_type=rule_name,
+                dedupe_key=f"{rule_name}:{event.home_id}:{event.camera_id}:{ts_ms // 3_600_000}",
+                severity="URGENT" if hazard_kind == "kitchen_stove" else "WARNING",
+                message=summary,
+                details={
+                    "room_name": event.room_name,
+                    "hazard_type": hazard_kind,
+                    "location_hint": str(event.details.get("location_hint") or ""),
+                },
+                bypass_quiet_hours=(hazard_kind == "kitchen_stove"),
+                now_ms=ts_ms,
+            )
+            if al is not None:
+                short_visit_alert.append(al)
+
         if night_door_triggered:
             al = await self._emit_deduped_alert(
                 home_id=event.home_id,

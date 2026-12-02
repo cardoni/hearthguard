@@ -719,7 +719,55 @@ class HomeInsightsService:
             else:
                 answer = "No caregiver or visitor arrivals have been recorded in the past 7 days."
 
-        # Intent 4: Falls, safety flags, alerts, near-misses, this week
+        # Intent 4a: Walking speed, mobility, chair-rise, furniture support, trip hazards
+        elif re.search(
+            r"\b(walk|walking|gait|pace|speed|mobility|sit.?to.?stand|chair|lean|leaning|support|furniture|hazards?|trip|trips|rug)\b",
+            q,
+        ):
+            hazard_alerts = [a for a in alerts if a.rule_type in ("trip_hazard", "kitchen_safety")]
+            trends = await self.get_trends(home_id, days=14)
+            mob = (trends or {}).get("mobility_summary", {})
+            avg_speed = mob.get("avg_gait_speed_m_s")
+            sts_count = int(mob.get("total_sit_to_stand") or 0)
+            sts_sec = mob.get("avg_sit_to_stand_sec")
+            lean_count = int(mob.get("total_support_leaning") or 0)
+            if re.search(r"\b(hazards?|trip|trips|rug)\b", q):
+                if hazard_alerts:
+                    answer = (
+                        f"{len(hazard_alerts)} proactive safety note{'s' if len(hazard_alerts) != 1 else ''} "
+                        f"in the last 7 days: {hazard_alerts[0].message}"
+                    )
+                else:
+                    answer = (
+                        f"No trip-hazard or kitchen-safety alerts were flagged for {home.display_name} "
+                        "over the past 7 days."
+                    )
+            elif avg_speed is not None or sts_count > 0 or lean_count > 0:
+                pieces: list[str] = []
+                if avg_speed is not None:
+                    pieces.append(f"walking pace averaged {avg_speed:.2f} m/s")
+                if sts_count > 0:
+                    sts_txt = f"{sts_count} chair-rise transition{'s' if sts_count != 1 else ''}"
+                    if sts_sec is not None:
+                        sts_txt += f" (avg {sts_sec:.1f}s)"
+                    pieces.append(sts_txt)
+                if lean_count > 0:
+                    pieces.append(
+                        f"{lean_count} cautious leaning/support moment{'s' if lean_count != 1 else ''} noticed"
+                    )
+                answer = (
+                    f"Over the last 14 days at {home.display_name}, passive pose tracking observed: "
+                    f"{'; '.join(pieces)}."
+                )
+            else:
+                answer = (
+                    "HearthGuard hasn't collected enough walking or chair-rise bouts yet to estimate "
+                    "a mobility baseline. As cameras observe normal room movement, walking pace and "
+                    "sit-to-stand trends appear automatically in Trends."
+                )
+                confidence = "medium"
+
+        # Intent 4b: Falls, safety flags, alerts, near-misses, this week
         elif re.search(
             r"\b(fall|fell|incident|alert|flag|flagged|worry|wrong|near.?miss|emergency|week)\b", q
         ):
@@ -733,10 +781,12 @@ class HomeInsightsService:
                     f"from {_fmt_time(inc.created_at_ms, tz)}. Please open Safety Alerts to review and respond."
                 )
             elif incidents or alerts:
+                latest_note = f" Latest: {alerts[0].message}" if alerts else ""
                 answer = (
                     f"In the last 7 days, HearthGuard logged {len(incidents)} safety incident"
                     f"{'s' if len(incidents) != 1 else ''} (none currently open) and "
                     f"{len(alerts)} routine check-in alert{'s' if len(alerts) != 1 else ''}."
+                    f"{latest_note}"
                 )
                 if incidents:
                     frames = json.loads(incidents[0].blurred_frames_json)
@@ -927,6 +977,14 @@ class HomeInsightsService:
             night_rows: list[TelemetryEventRow] = []
             rooms_seen: set[str] = set()
             near_misses = 0
+            gait_weighted_sum = 0.0
+            gait_weight_total = 0
+            cadence_vals: list[float] = []
+            sts_count_day = 0
+            sts_sec_sum = 0.0
+            sts_sec_count = 0
+            support_leaning_day = 0
+            active_sec_day = 0.0
 
             for r in d_tel:
                 payload = json.loads(r.payload_json)
@@ -939,6 +997,24 @@ class HomeInsightsService:
                         daytime_mins.append(ev_dt.hour * 60 + ev_dt.minute)
                 if r.event_type == TelemetryEventType.NEAR_MISS.value:
                     near_misses += 1
+                if r.event_type == TelemetryEventType.MOBILITY_SNAPSHOT.value:
+                    det = payload.get("details") or {}
+                    gs = det.get("gait_speed_m_s")
+                    gs_n = max(1, int(det.get("gait_samples") or 1))
+                    if isinstance(gs, (int, float)) and gs > 0:
+                        gait_weighted_sum += float(gs) * gs_n
+                        gait_weight_total += gs_n
+                    cad = det.get("cadence_spm")
+                    if isinstance(cad, (int, float)) and cad > 0:
+                        cadence_vals.append(float(cad))
+                    sc = int(det.get("sit_to_stand_count") or 0)
+                    sts_count_day += sc
+                    sa = det.get("sit_to_stand_avg_sec")
+                    if sc > 0 and isinstance(sa, (int, float)) and sa > 0:
+                        sts_sec_sum += float(sa) * sc
+                        sts_sec_count += sc
+                    support_leaning_day += int(det.get("support_leaning_count") or 0)
+                    active_sec_day += float(det.get("active_seconds") or 0.0)
 
             first_min: int | None = min(daytime_mins) if daytime_mins else None
             last_min: int | None = max(daytime_mins) if daytime_mins else None
@@ -959,6 +1035,13 @@ class HomeInsightsService:
             near_misses = max(near_misses, int(d_metrics.get("near_miss_count") or 0))
             inc_count = max(inc_by_date[dkey], int(d_metrics.get("incident_count") or 0))
             visit_count = max(visits_by_date[dkey], int(d_metrics.get("visit_count") or 0))
+            avg_gait_day = (
+                round(gait_weighted_sum / gait_weight_total, 2) if gait_weight_total > 0 else None
+            )
+            avg_cadence_day = (
+                round(sum(cadence_vals) / len(cadence_vals), 1) if cadence_vals else None
+            )
+            avg_sts_day = round(sts_sec_sum / sts_sec_count, 2) if sts_sec_count > 0 else None
 
             daily_points.append(
                 {
@@ -973,6 +1056,12 @@ class HomeInsightsService:
                     "near_misses": near_misses,
                     "incidents": inc_count,
                     "visits": visit_count,
+                    "avg_gait_speed_m_s": avg_gait_day,
+                    "cadence_spm": avg_cadence_day,
+                    "sit_to_stand_count": sts_count_day,
+                    "sit_to_stand_avg_sec": avg_sts_day,
+                    "support_leaning_count": support_leaning_day,
+                    "active_minutes": round(active_sec_day / 60.0, 1),
                 }
             )
 
@@ -1001,13 +1090,71 @@ class HomeInsightsService:
         recent_act_avg = sum(p["activity_events"] for p in recent_slice) / len(recent_slice)
         base_act_avg = sum(p["activity_events"] for p in baseline_slice) / len(baseline_slice)
 
+        # Passive pose mobility rollups
+        all_gait = [
+            float(p["avg_gait_speed_m_s"])
+            for p in daily_points
+            if p["avg_gait_speed_m_s"] is not None
+        ]
+        recent_gait = [
+            float(p["avg_gait_speed_m_s"])
+            for p in recent_slice
+            if p["avg_gait_speed_m_s"] is not None
+        ]
+        base_gait = [
+            float(p["avg_gait_speed_m_s"])
+            for p in baseline_slice
+            if p["avg_gait_speed_m_s"] is not None
+        ]
+        avg_gait_speed = round(sum(all_gait) / len(all_gait), 2) if all_gait else None
+        recent_gait_avg = round(sum(recent_gait) / len(recent_gait), 2) if recent_gait else None
+        base_gait_avg = round(sum(base_gait) / len(base_gait), 2) if base_gait else None
+        gait_change_pct = (
+            round(((recent_gait_avg - base_gait_avg) / base_gait_avg) * 100)
+            if recent_gait_avg is not None and base_gait_avg is not None and base_gait_avg > 0
+            else 0
+        )
+
+        all_cadence = [
+            float(p["cadence_spm"]) for p in daily_points if p["cadence_spm"] is not None
+        ]
+        avg_cadence = round(sum(all_cadence) / len(all_cadence), 1) if all_cadence else None
+
+        total_sts = sum(int(p["sit_to_stand_count"]) for p in daily_points)
+        sts_avgs = [
+            float(p["sit_to_stand_avg_sec"])
+            for p in daily_points
+            if p["sit_to_stand_avg_sec"] is not None
+        ]
+        avg_sts_sec = round(sum(sts_avgs) / len(sts_avgs), 2) if sts_avgs else None
+        total_support_leaning = sum(int(p["support_leaning_count"]) for p in daily_points)
+        recent_support_leaning = sum(int(p["support_leaning_count"]) for p in recent_slice)
+        avg_active_minutes = round(
+            sum(float(p["active_minutes"]) for p in daily_points) / max(1, len(daily_points)), 1
+        )
+
+        mobility_summary = {
+            "avg_gait_speed_m_s": avg_gait_speed,
+            "recent_gait_speed_m_s": recent_gait_avg,
+            "baseline_gait_speed_m_s": base_gait_avg,
+            "gait_change_pct": gait_change_pct,
+            "avg_cadence_spm": avg_cadence,
+            "total_sit_to_stand": total_sts,
+            "avg_sit_to_stand_sec": avg_sts_sec,
+            "total_support_leaning": total_support_leaning,
+            "avg_active_minutes_per_day": avg_active_minutes,
+        }
+
         total_near_misses = sum(p["near_misses"] for p in daily_points)
         total_incidents = sum(p["incidents"] for p in daily_points)
         total_visits = sum(p["visits"] for p in daily_points)
         days_with_data = sum(
             1
             for p in daily_points
-            if p["activity_events"] > 0 or p["overnight_trips"] > 0 or p["visits"] > 0
+            if p["activity_events"] > 0
+            or p["overnight_trips"] > 0
+            or p["visits"] > 0
+            or p["avg_gait_speed_m_s"] is not None
         )
 
         observations: list[dict[str, Any]] = []
@@ -1119,6 +1266,54 @@ class HomeInsightsService:
                 }
             )
 
+        # Phase 2 Pose Mobility Observations
+        if recent_gait_avg is not None:
+            if gait_change_pct <= -15:
+                observations.append(
+                    {
+                        "id": "gait_pace",
+                        "category": "Mobility",
+                        "severity": "noteworthy",
+                        "title": "Walking pace looks slower",
+                        "summary": (
+                            f"Recent walking pace averaged {recent_gait_avg:.2f} m/s "
+                            f"({abs(gait_change_pct)}% slower than the earlier {base_gait_avg:.2f} m/s baseline)."
+                        ),
+                    }
+                )
+            else:
+                observations.append(
+                    {
+                        "id": "gait_pace",
+                        "category": "Mobility",
+                        "severity": "steady",
+                        "title": "Walking pace is steady",
+                        "summary": (
+                            f"Observed walking pace averaged {recent_gait_avg:.2f} m/s"
+                            + (
+                                f" with {total_sts} chair-rise transitions."
+                                if total_sts > 0
+                                else "."
+                            )
+                        ),
+                    }
+                )
+
+        if recent_support_leaning >= 3:
+            observations.append(
+                {
+                    "id": "support_leaning",
+                    "category": "Mobility",
+                    "severity": "attention" if recent_support_leaning >= 6 else "noteworthy",
+                    "title": "Reaching or leaning for support",
+                    "summary": (
+                        f"Passive posture tracking noticed {recent_support_leaning} cautious "
+                        "leaning/furniture-support moments over the last 7 days — worth mentioning "
+                        "at a routine check-in."
+                    ),
+                }
+            )
+
         if total_incidents > 0 or total_near_misses > 0:
             observations.append(
                 {
@@ -1159,6 +1354,18 @@ class HomeInsightsService:
             f"Safety & stability: {total_incidents} fall alert{'s' if total_incidents != 1 else ''}, {total_near_misses} near-miss{'es' if total_near_misses != 1 else ''}.",
             f"Caregiver & visitor support: {total_visits} non-biometric visit{'s' if total_visits != 1 else ''} recorded.",
         ]
+        if avg_gait_speed is not None or total_sts > 0 or total_support_leaning > 0:
+            mob_bits: list[str] = []
+            if avg_gait_speed is not None:
+                mob_bits.append(f"walking pace avg {avg_gait_speed:.2f} m/s")
+            if total_sts > 0:
+                sts_str = f"{total_sts} chair-rise transitions"
+                if avg_sts_sec is not None:
+                    sts_str += f" (avg {avg_sts_sec:.1f}s)"
+                mob_bits.append(sts_str)
+            if total_support_leaning > 0:
+                mob_bits.append(f"{total_support_leaning} cautious support/leaning moments")
+            highlights.append(f"Passive pose mobility (CPU): {'; '.join(mob_bits)}.")
 
         doctor_summary = {
             "home_display_name": home.display_name,
@@ -1178,6 +1385,10 @@ class HomeInsightsService:
                 "incident_count": total_incidents,
                 "near_miss_count": total_near_misses,
                 "caregiver_visit_count": total_visits,
+                "avg_gait_speed_m_s": avg_gait_speed,
+                "total_sit_to_stand": total_sts,
+                "avg_sit_to_stand_sec": avg_sts_sec,
+                "total_support_leaning": total_support_leaning,
             },
             "recent_notable_events": [
                 {
@@ -1207,6 +1418,56 @@ class HomeInsightsService:
             "display_name": home.display_name,
             "days": clamped_days,
             "daily_points": daily_points,
+            "mobility_summary": mobility_summary,
             "observations": observations,
             "doctor_summary": doctor_summary,
+        }
+
+    async def get_rpm_mobility(
+        self,
+        home_id: str,
+        *,
+        days: int = 28,
+    ) -> dict[str, Any] | None:
+        """Structured B2B RPM/RTM mobility & routine API payload (strictly zero-biometrics)."""
+        trends = await self.get_trends(home_id, days=days)
+        if trends is None:
+            return None
+        mob = trends["mobility_summary"]
+        doc = trends["doctor_summary"]["metrics"]
+        return {
+            "home_id": home_id,
+            "source": "hearthguard_pose_cpu",
+            "privacy_mode": "video_only_zero_biometrics",
+            "period_days": trends["days"],
+            "period_label": trends["doctor_summary"]["period_label"],
+            "summary": {
+                "walking_speed_m_s": mob["avg_gait_speed_m_s"],
+                "baseline_walking_speed_m_s": mob["baseline_gait_speed_m_s"],
+                "walking_speed_change_pct": mob["gait_change_pct"],
+                "cadence_spm": mob["avg_cadence_spm"],
+                "sit_to_stand_count": mob["total_sit_to_stand"],
+                "sit_to_stand_avg_sec": mob["avg_sit_to_stand_sec"],
+                "support_leaning_events": mob["total_support_leaning"],
+                "avg_active_minutes_per_day": mob["avg_active_minutes_per_day"],
+                "avg_overnight_trips": doc["avg_overnight_trips"],
+                "caregiver_visits_count": doc["caregiver_visit_count"],
+                "fall_incidents_count": doc["incident_count"],
+                "near_miss_count": doc["near_miss_count"],
+            },
+            "daily_measurements": [
+                {
+                    "date": p["local_date"],
+                    "walking_speed_m_s": p["avg_gait_speed_m_s"],
+                    "cadence_spm": p["cadence_spm"],
+                    "sit_to_stand_count": p["sit_to_stand_count"],
+                    "sit_to_stand_avg_sec": p["sit_to_stand_avg_sec"],
+                    "support_leaning_events": p["support_leaning_count"],
+                    "active_minutes": p["active_minutes"],
+                    "overnight_trips": p["overnight_trips"],
+                    "caregiver_visits": p["visits"],
+                }
+                for p in trends["daily_points"]
+            ],
+            "disclaimer": GENERAL_WELLNESS_DISCLAIMER,
         }

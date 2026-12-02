@@ -97,6 +97,10 @@ export function formatRuleTypeLabel(ruleType: string): string {
       return "Missed caregiver visit";
     case "caregiver_short":
       return "Shorter caregiver visit";
+    case "trip_hazard":
+      return "Possible trip hazard";
+    case "kitchen_safety":
+      return "Kitchen safety check";
     default:
       return ruleType.replace(/_/g, " ");
   }

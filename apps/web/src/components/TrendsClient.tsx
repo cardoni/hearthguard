@@ -196,6 +196,106 @@ function DailyActivityAreaChart({ points }: { points: TrendDailyPoint[] }) {
   );
 }
 
+function WalkingSpeedChart({
+  points,
+  baseline,
+}: {
+  points: TrendDailyPoint[];
+  baseline: number | null | undefined;
+}) {
+  const withSpeed = points.filter((p) => p.avg_gait_speed_m_s !== null);
+  if (withSpeed.length === 0) {
+    return (
+      <div className="frame-placeholder" style={{ minHeight: 150 }}>
+        Walking speed (m/s) charts automatically once cameras observe upright walking bouts.
+      </div>
+    );
+  }
+  const w = 520;
+  const h = 165;
+  const padL = 44;
+  const padR = 14;
+  const padT = 16;
+  const padB = 26;
+  const maxSpeed = Math.max(1.4, ...withSpeed.map((p) => p.avg_gait_speed_m_s ?? 0));
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+  const yFor = (s: number) => padT + plotH - (Math.min(maxSpeed, Math.max(0, s)) / maxSpeed) * plotH;
+  const xFor = (idx: number) =>
+    padL + (points.length <= 1 ? plotW / 2 : (idx / (points.length - 1)) * plotW);
+
+  const validCoords = points
+    .map((p, idx) =>
+      p.avg_gait_speed_m_s !== null
+        ? { x: xFor(idx), y: yFor(p.avg_gait_speed_m_s), p }
+        : null
+    )
+    .filter((v): v is { x: number; y: number; p: TrendDailyPoint } => v !== null);
+
+  const linePath = validCoords
+    .map((c, i) => `${i === 0 ? "M" : "L"} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`)
+    .join(" ");
+
+  return (
+    <svg viewBox={`0 0 ${w} ${h}`} className="chart-svg" role="img" aria-label="Walking speed trend in meters per second">
+      {[0.4, 0.8, 1.2].map((t) => (
+        <g key={t}>
+          <line
+            x1={padL}
+            x2={w - padR}
+            y1={yFor(t)}
+            y2={yFor(t)}
+            stroke="var(--border)"
+            strokeDasharray="3 4"
+          />
+          <text x={padL - 8} y={yFor(t) + 4} textAnchor="end" fontSize="10" fill="var(--text-dim)">
+            {t.toFixed(1)}
+          </text>
+        </g>
+      ))}
+      {baseline !== null && baseline !== undefined && baseline > 0 && (
+        <line
+          x1={padL}
+          x2={w - padR}
+          y1={yFor(baseline)}
+          y2={yFor(baseline)}
+          stroke="var(--text-dim)"
+          strokeDasharray="5 5"
+          strokeWidth={1.5}
+        />
+      )}
+      {linePath && (
+        <path
+          d={linePath}
+          fill="none"
+          stroke="var(--brand-terracotta)"
+          strokeWidth={2.4}
+          strokeLinejoin="round"
+        />
+      )}
+      {validCoords.map((c) => (
+        <circle
+          key={c.p.local_date}
+          cx={c.x}
+          cy={c.y}
+          r={4}
+          fill="var(--brand-terracotta)"
+        >
+          <title>
+            {c.p.label}: {c.p.avg_gait_speed_m_s?.toFixed(2)} m/s
+          </title>
+        </circle>
+      ))}
+      <text x={padL} y={h - 6} fontSize="10" fill="var(--text-dim)">
+        {points[0]?.label}
+      </text>
+      <text x={w - padR} y={h - 6} textAnchor="end" fontSize="10" fill="var(--text-dim)">
+        {points[points.length - 1]?.label}
+      </text>
+    </svg>
+  );
+}
+
 export function TrendsClient() {
   const { activeHomeId, activeHome, accessToken } = useAuth();
   const [days, setDays] = useState<7 | 28 | 56>(56);
@@ -221,10 +321,12 @@ export function TrendsClient() {
     void loadTrends();
   }, [loadTrends]);
 
+  const mob = data?.mobility_summary;
+
   return (
     <AuthenticatedPageGate
       pageTitle="Changes Over Time"
-      pageDescription="Multi-week routine patterns and printable Doctor's-Visit Summary."
+      pageDescription="Multi-week routine patterns, passive pose mobility trends, and printable Doctor's-Visit Summary."
     >
       <section aria-labelledby="trends-heading">
         <div className="page-header no-print">
@@ -233,7 +335,7 @@ export function TrendsClient() {
             <h1 id="trends-heading">Patterns across weeks</h1>
             <p className="page-subtitle">
               <strong>{activeHome?.display_name}</strong> &mdash; Notice gradual shifts in
-              mornings, nights, and daytime movement that are easy to miss day to day.
+              mornings, nights, walking pace, and daytime movement that are easy to miss day to day.
             </p>
           </div>
           <div className="inline-actions">
@@ -300,6 +402,64 @@ export function TrendsClient() {
                   </p>
                 </article>
               ))}
+            </div>
+
+            {/* Phase 2: Passive Pose Mobility Section (CPU-only, zero biometrics) */}
+            <div className="card no-print" style={{ marginBottom: "1.35rem" }}>
+              <div className="card-header-row">
+                <div>
+                  <span className="page-eyebrow">Passive Pose Mobility (CPU &bull; Zero Biometrics)</span>
+                  <h2 style={{ margin: 0 }}>Walking Pace, Chair Rises &amp; Balance Support</h2>
+                </div>
+                {mob?.avg_gait_speed_m_s !== null && mob?.avg_gait_speed_m_s !== undefined && (
+                  <span
+                    className={`status-badge ${
+                      (mob.gait_change_pct ?? 0) <= -15 ? "status-warn" : "status-ok"
+                    }`}
+                  >
+                    {mob.avg_gait_speed_m_s.toFixed(2)} m/s avg
+                  </span>
+                )}
+              </div>
+
+              <div className="two-col-layout" style={{ alignItems: "center" }}>
+                <div>
+                  <WalkingSpeedChart
+                    points={data.daily_points}
+                    baseline={mob?.baseline_gait_speed_m_s}
+                  />
+                  <div className="small-dim" style={{ marginTop: "0.35rem" }}>
+                    Solid line: daily walking pace proxy (m/s) &bull; Dashed line: prior baseline
+                  </div>
+                </div>
+                <div className="metric-grid" style={{ marginTop: 0 }}>
+                  <div className="metric-box">
+                    <div className="small-dim">Walking Pace</div>
+                    <div className="metric-value">
+                      {mob?.avg_gait_speed_m_s !== null && mob?.avg_gait_speed_m_s !== undefined
+                        ? `${mob.avg_gait_speed_m_s.toFixed(2)} m/s`
+                        : "—"}
+                    </div>
+                  </div>
+                  <div className="metric-box">
+                    <div className="small-dim">Chair Rises</div>
+                    <div className="metric-value">
+                      {mob?.total_sit_to_stand ?? 0}
+                      {mob?.avg_sit_to_stand_sec ? (
+                        <span className="small-dim"> ({mob.avg_sit_to_stand_sec.toFixed(1)}s)</span>
+                      ) : null}
+                    </div>
+                  </div>
+                  <div className="metric-box">
+                    <div className="small-dim">Support / Leaning</div>
+                    <div className="metric-value">{mob?.total_support_leaning ?? 0}</div>
+                  </div>
+                  <div className="metric-box">
+                    <div className="small-dim">Active Min / Day</div>
+                    <div className="metric-value">{mob?.avg_active_minutes_per_day ?? 0}m</div>
+                  </div>
+                </div>
+              </div>
             </div>
 
             {/* Visual Charts */}
