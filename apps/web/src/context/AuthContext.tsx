@@ -12,6 +12,7 @@ import {
 import {
   type SessionHomeSummary,
   type SessionPrincipal,
+  completeOAuthHandoff,
   createHome,
   fetchAuthSession,
 } from "@/lib/api";
@@ -175,10 +176,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [accessToken, setActiveHomeId]
   );
 
-  // Restore saved session or 1-click `#token=...` hash launch link on initial mount
+  // Restore saved session, OAuth `?oauth_code=...` callback, or 1-click `#token=...` invite link
   useEffect(() => {
     let cancelled = false;
     async function bootstrap() {
+      let oauthCode = "";
+      let oauthError = "";
+      if (typeof window !== "undefined" && window.location.search) {
+        const searchParams = new URLSearchParams(window.location.search);
+        oauthCode = (searchParams.get("oauth_code") || "").trim();
+        oauthError = (searchParams.get("auth_error") || "").trim();
+        if (oauthCode || oauthError) {
+          searchParams.delete("oauth_code");
+          searchParams.delete("auth_error");
+          const remaining = searchParams.toString();
+          window.history.replaceState(
+            null,
+            "",
+            window.location.pathname + (remaining ? `?${remaining}` : "") + window.location.hash
+          );
+        }
+      }
+
       let hashToken = "";
       if (typeof window !== "undefined" && window.location.hash.includes("token=")) {
         const params = new URLSearchParams(window.location.hash.replace(/^#/, ""));
@@ -211,7 +230,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         storedToken = "";
       }
 
-      const candidateToken = hashToken || storedToken;
+      if (oauthError) {
+        if (!cancelled) {
+          setStatus("signed_out");
+          setAuthError(oauthError);
+        }
+        return;
+      }
+
+      let oauthToken = "";
+      if (oauthCode) {
+        try {
+          const redeemed = await completeOAuthHandoff(oauthCode);
+          oauthToken = redeemed.access_token;
+        } catch (err: unknown) {
+          if (!cancelled) {
+            setStatus("signed_out");
+            setAuthError(err instanceof Error ? err.message : "Sign-in could not be completed.");
+          }
+          return;
+        }
+      }
+
+      const candidateToken = oauthToken || hashToken || storedToken;
       if (!candidateToken) {
         if (!cancelled) setStatus("signed_out");
         return;
@@ -225,7 +266,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           session.principal,
           session.homes,
           storedHome,
-          hashToken ? true : fromLocal
+          oauthToken || hashToken ? true : fromLocal
         );
       } catch {
         if (cancelled) return;

@@ -27,6 +27,8 @@ export interface SessionPrincipal {
   org_id: string | null;
   home_id: string | null;
   label: string;
+  email?: string | null;
+  auth_provider?: string | null;
   can_write: boolean;
 }
 
@@ -1391,4 +1393,118 @@ export async function fetchRpmHomeMobility(
     throw new Error(await parseError(res, "Unable to load RPM mobility report"));
   }
   return (await res.json()) as RpmMobilityReport;
+}
+
+export interface OAuthProvidersStatus {
+  google: { enabled: boolean; label: string };
+  apple: { enabled: boolean; label: string };
+  signup_enabled: boolean;
+}
+
+export interface AuthorizedUserItem {
+  user_id: string;
+  email: string;
+  display_name: string;
+  role: "super_admin" | "org_admin" | "family_admin" | "family_viewer" | string;
+  org_id: string;
+  home_id: string | null;
+  google_linked: boolean;
+  apple_linked: boolean;
+  enabled: boolean;
+  last_login_at_ms: number | null;
+  last_login_provider: string | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export async function fetchOAuthProviders(): Promise<OAuthProvidersStatus> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/auth/oauth/providers`, {
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    return {
+      google: { enabled: false, label: "Google" },
+      apple: { enabled: false, label: "Apple" },
+      signup_enabled: false,
+    };
+  }
+  return (await res.json()) as OAuthProvidersStatus;
+}
+
+export async function completeOAuthHandoff(code: string): Promise<{
+  access_token: string;
+  provider: "google" | "apple" | string;
+  user: AuthorizedUserItem;
+  expires_at_ms: number;
+}> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/auth/oauth/complete`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ code }),
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to complete sign-in"));
+  }
+  return (await res.json()) as {
+    access_token: string;
+    provider: "google" | "apple" | string;
+    user: AuthorizedUserItem;
+    expires_at_ms: number;
+  };
+}
+
+export async function fetchHomeUsers(
+  homeId: string,
+  accessToken: string
+): Promise<AuthorizedUserItem[]> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/users`, {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to load authorized family emails"));
+  }
+  const data = (await res.json()) as { users: AuthorizedUserItem[] };
+  return data.users;
+}
+
+export async function upsertHomeUser(
+  homeId: string,
+  payload: {
+    email: string;
+    display_name: string;
+    role: "family_admin" | "family_viewer";
+    enabled?: boolean;
+  },
+  accessToken: string
+): Promise<AuthorizedUserItem> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/users`, {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to authorize family email"));
+  }
+  const data = (await res.json()) as { user: AuthorizedUserItem };
+  return data.user;
+}
+
+export async function deleteHomeUser(
+  homeId: string,
+  userId: string,
+  accessToken: string
+): Promise<void> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/v1/homes/${encodeURIComponent(homeId)}/users/${encodeURIComponent(userId)}`,
+    {
+      method: "DELETE",
+      headers: authHeaders(accessToken),
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to remove family sign-in email"));
+  }
 }

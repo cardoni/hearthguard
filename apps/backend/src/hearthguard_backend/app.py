@@ -30,6 +30,7 @@ from urllib.parse import parse_qs
 from uuid import uuid4
 
 import cv2
+import httpx
 import numpy as np
 import structlog
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
@@ -58,6 +59,14 @@ from hearthguard_backend.notifiers import (
     render_dtmf_response_twiml,
     render_escalation_twiml,
     verify_twilio_signature,
+)
+from hearthguard_backend.oauth_auth import (
+    SESSION_TOKEN_PREFIX,
+    OAuthAuthError,
+    OAuthAuthService,
+    OAuthConfig,
+    OAuthProvider,
+    serialize_user_row,
 )
 from hearthguard_backend.scheduler_rules import RoutineRuleEngine
 from hearthguard_backend.tenant_auth import TenantPrincipal, TenantRole, TenantTokenService
@@ -258,6 +267,43 @@ class CameraRegisterRequest(BaseModel):
     room_name: str = Field(min_length=1, max_length=128)
     provider: Literal["lan_rtsp", "edge_device", "replay_file"] = "lan_rtsp"
     power_source: Literal["wired", "battery", "unknown"] = "wired"
+
+
+class OAuthStartRequest(BaseModel):
+    redirect_uri: str = Field(min_length=8, max_length=512)
+    next_path: str | None = Field(default="/dashboard", max_length=256)
+
+
+class OAuthCallbackRequest(BaseModel):
+    code: str = Field(min_length=1, max_length=2048)
+    state: str = Field(min_length=1, max_length=4096)
+    redirect_uri: str = Field(min_length=8, max_length=512)
+    user_json: str | None = Field(default=None, max_length=4096)
+
+
+class OAuthCompleteRequest(BaseModel):
+    code: str = Field(min_length=1, max_length=4096)
+
+
+class OAuthIdTokenExchangeRequest(BaseModel):
+    provider: OAuthProvider
+    id_token: str = Field(min_length=16, max_length=8192)
+
+
+class HomeUserUpsertRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    display_name: str = Field(min_length=1, max_length=128)
+    role: Literal["family_admin", "family_viewer"] = "family_admin"
+    enabled: bool = True
+
+
+class AdminUserUpsertRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    display_name: str = Field(min_length=1, max_length=128)
+    role: TenantRole = "family_admin"
+    home_id: str | None = Field(default=None, max_length=64)
+    org_id: str = Field(default="family_default", min_length=1, max_length=64)
+    enabled: bool = True
 
 
 @dataclass
@@ -546,6 +592,8 @@ def create_app(
     clock: Clock | None = None,
     auto_create_schema: bool = True,
     enable_background_tasks: bool | None = None,
+    oauth_config: OAuthConfig | None = None,
+    oauth_http_client: httpx.AsyncClient | None = None,
 ) -> FastAPI:
     """Create the HearthGuard FastAPI application (Phases 1 & 2)."""
     active_clock: Clock = clock or SystemClock()
@@ -635,6 +683,15 @@ def create_app(
         clock=active_clock,
     )
     tenant_tokens = TenantTokenService(db=active_db, clock=active_clock)
+    active_oauth_config = oauth_config or OAuthConfig.from_env(
+        fallback_signing_secret=active_ack_secret or active_admin_key
+    )
+    oauth_service = OAuthAuthService(
+        db=active_db,
+        config=active_oauth_config,
+        clock=active_clock,
+        http_client=oauth_http_client,
+    )
     billing_service = BillingEntitlementService(db=active_db, clock=active_clock)
     cost_telemetry = CostTelemetryService(db=active_db, clock=active_clock)
     owns_watchdog = watchdog is None
@@ -719,23 +776,31 @@ def create_app(
     async def require_session_principal(
         authorization: str | None = Header(default=None, alias="Authorization"),
     ) -> TenantPrincipal:
-        """Fail-closed session authenticator supporting hg_home_*, hg_org_*, and Admin Key."""
+        """Fail-closed session authenticator supporting hg_sess_*, hg_home_*, hg_org_*, and Admin Key."""
         if authorization:
             parts = authorization.strip().split(None, 1)
-            if (
-                len(parts) == 2
-                and parts[0].lower() == "bearer"
-                and (parts[1].startswith("hg_home_") or parts[1].startswith("hg_org_"))
-            ):
-                await _ensure_schema()
-                principal = await tenant_tokens.verify_token(parts[1].strip())
-                if principal is None:
-                    raise HTTPException(
-                        status_code=status.HTTP_401_UNAUTHORIZED,
-                        detail="Invalid, expired, or revoked tenant token",
-                        headers={"WWW-Authenticate": "Bearer"},
-                    )
-                return principal
+            if len(parts) == 2 and parts[0].lower() == "bearer":
+                raw_bearer = parts[1].strip()
+                if raw_bearer.startswith(SESSION_TOKEN_PREFIX):
+                    await _ensure_schema()
+                    principal = await oauth_service.verify_session_token(raw_bearer)
+                    if principal is None:
+                        raise HTTPException(
+                            status_code=status.HTTP_401_UNAUTHORIZED,
+                            detail="Session expired or account disabled. Please sign in again.",
+                            headers={"WWW-Authenticate": "Bearer"},
+                        )
+                    return principal
+                if raw_bearer.startswith("hg_home_") or raw_bearer.startswith("hg_org_"):
+                    await _ensure_schema()
+                    principal = await tenant_tokens.verify_token(raw_bearer)
+                    if principal is None:
+                        raise HTTPException(
+                            status_code=status.HTTP_401_UNAUTHORIZED,
+                            detail="Invalid, expired, or revoked tenant token",
+                            headers={"WWW-Authenticate": "Bearer"},
+                        )
+                    return principal
 
         require_admin_auth(authorization)
         return TenantPrincipal(
@@ -745,6 +810,17 @@ def create_app(
             token_id=None,
             label="Platform Admin",
         )
+
+    async def require_super_admin_principal(
+        authorization: str | None = Header(default=None, alias="Authorization"),
+    ) -> TenantPrincipal:
+        principal = await require_session_principal(authorization)
+        if principal.role != "super_admin":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Platform administrator access required",
+            )
+        return principal
 
     async def _authorize_home(
         home_id: str,
@@ -2681,10 +2757,216 @@ def create_app(
                 "org_id": principal.org_id,
                 "home_id": principal.home_id,
                 "label": principal.label,
+                "email": principal.email,
+                "auth_provider": principal.auth_provider,
                 "can_write": principal.role in ("super_admin", "org_admin", "family_admin"),
             },
             "homes": home_summaries,
         }
+
+    # --- Google & Apple OIDC Sign-In (Existing Users Matched by Verified Email) ---
+
+    @app.get("/v1/auth/oauth/providers")
+    async def get_oauth_providers() -> dict[str, Any]:
+        """Return public non-secret status of Google and Apple Sign-In providers."""
+        return oauth_service.provider_status()
+
+    @app.post("/v1/auth/oauth/{provider}/start")
+    async def start_oauth_signin(
+        provider: OAuthProvider,
+        body: OAuthStartRequest,
+    ) -> dict[str, Any]:
+        """Start Google or Apple OAuth authorization code flow with signed anti-CSRF state."""
+        try:
+            res = oauth_service.start_authorization(
+                provider=provider,
+                redirect_uri=body.redirect_uri,
+                next_path=body.next_path,
+            )
+        except OAuthAuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        return {
+            "provider": res.provider,
+            "authorization_url": res.authorization_url,
+            "state": res.state,
+        }
+
+    @app.post("/v1/auth/oauth/{provider}/callback")
+    async def handle_oauth_callback(
+        provider: OAuthProvider,
+        body: OAuthCallbackRequest,
+    ) -> dict[str, Any]:
+        """Exchange provider code, cryptographically verify ID token, and match an existing user."""
+        await _ensure_schema()
+        try:
+            res = await oauth_service.complete_callback(
+                provider=provider,
+                code=body.code,
+                state=body.state,
+                redirect_uri=body.redirect_uri,
+                user_json=body.user_json,
+            )
+        except OAuthAuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        return {
+            "handoff_code": res.handoff_code,
+            "next_path": res.next_path,
+            "provider": res.provider,
+            "user": res.user,
+        }
+
+    @app.post("/v1/auth/oauth/complete")
+    async def complete_oauth_handoff(
+        body: OAuthCompleteRequest,
+    ) -> dict[str, Any]:
+        """Redeem a single-use 90-second OAuth handoff code for a HearthGuard session token."""
+        await _ensure_schema()
+        try:
+            res = await oauth_service.redeem_handoff_code(body.code)
+        except OAuthAuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        return {
+            "access_token": res.access_token,
+            "provider": res.provider,
+            "user": res.user,
+            "expires_at_ms": res.expires_at_ms,
+        }
+
+    @app.post("/v1/auth/oauth/exchange")
+    async def exchange_oauth_id_token(
+        body: OAuthIdTokenExchangeRequest,
+    ) -> dict[str, Any]:
+        """Verify a Google or Apple ID token directly and issue a HearthGuard session token."""
+        await _ensure_schema()
+        try:
+            res = await oauth_service.exchange_id_token(
+                provider=body.provider,
+                id_token=body.id_token,
+            )
+        except OAuthAuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        return {
+            "access_token": res.access_token,
+            "provider": res.provider,
+            "user": res.user,
+            "expires_at_ms": res.expires_at_ms,
+        }
+
+    # --- Authorized Family & Admin Sign-In User Management ---
+
+    @app.get("/v1/homes/{home_id}/users")
+    async def list_home_users(
+        home_id: str,
+        _principal: TenantPrincipal = Depends(require_home_read),
+    ) -> dict[str, Any]:
+        """List email accounts authorized to sign in to this home via Google or Apple."""
+        await _ensure_schema()
+        rows = await oauth_service.list_home_users(home_id)
+        return {"home_id": home_id, "users": [serialize_user_row(r) for r in rows]}
+
+    @app.post("/v1/homes/{home_id}/users", status_code=status.HTTP_201_CREATED)
+    async def upsert_home_user(
+        home_id: str,
+        body: HomeUserUpsertRequest,
+        principal: TenantPrincipal = Depends(require_home_write),
+    ) -> dict[str, Any]:
+        """Authorize a family member's Google/Apple email for this home (no public self-signup)."""
+        await _ensure_schema()
+        from hearthguard_backend.oauth_auth import normalize_email
+        from hearthguard_core.db.models import UserAccountRow
+
+        try:
+            clean_email = normalize_email(body.email)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Please enter a valid email address.",
+            ) from exc
+
+        async with active_db.session() as session:
+            existing = (
+                await session.execute(
+                    select(UserAccountRow).where(UserAccountRow.email == clean_email)
+                )
+            ).scalar_one_or_none()
+            if (
+                existing is not None
+                and principal.role != "super_admin"
+                and (
+                    existing.role in ("super_admin", "org_admin")
+                    or (existing.home_id is not None and existing.home_id != home_id)
+                )
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="This email belongs to a higher-privilege or different-home account.",
+                )
+
+        row = await oauth_service.upsert_user(
+            email=clean_email,
+            display_name=body.display_name,
+            role=body.role,
+            home_id=home_id,
+            enabled=body.enabled,
+        )
+        return {"user": serialize_user_row(row)}
+
+    @app.delete("/v1/homes/{home_id}/users/{user_id}")
+    async def delete_home_user(
+        home_id: str,
+        user_id: str,
+        _principal: TenantPrincipal = Depends(require_home_write),
+    ) -> dict[str, Any]:
+        """Remove an authorized family sign-in email from this home."""
+        await _ensure_schema()
+        deleted = await oauth_service.delete_user(user_id, home_id=home_id)
+        if not deleted:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+        return {"deleted": True, "user_id": user_id}
+
+    @app.get("/v1/admin/users")
+    async def list_all_users(
+        _principal: TenantPrincipal = Depends(require_super_admin_principal),
+    ) -> dict[str, Any]:
+        """List all authorized Google/Apple user accounts across all homes (super_admin)."""
+        await _ensure_schema()
+        rows = await oauth_service.list_all_users()
+        return {"users": [serialize_user_row(r) for r in rows]}
+
+    @app.post("/v1/admin/users", status_code=status.HTTP_201_CREATED)
+    async def admin_upsert_user(
+        body: AdminUserUpsertRequest,
+        _principal: TenantPrincipal = Depends(require_super_admin_principal),
+    ) -> dict[str, Any]:
+        """Create or update any authorized user account (including super_admin / org_admin)."""
+        await _ensure_schema()
+        try:
+            row = await oauth_service.upsert_user(
+                email=body.email,
+                display_name=body.display_name,
+                role=body.role,
+                home_id=body.home_id,
+                org_id=body.org_id,
+                enabled=body.enabled,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+        return {"user": serialize_user_row(row)}
+
+    @app.delete("/v1/admin/users/{user_id}")
+    async def admin_delete_user(
+        user_id: str,
+        _principal: TenantPrincipal = Depends(require_super_admin_principal),
+    ) -> dict[str, Any]:
+        """Delete any authorized user account (super_admin)."""
+        await _ensure_schema()
+        deleted = await oauth_service.delete_user(user_id)
+        if not deleted:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+        return {"deleted": True, "user_id": user_id}
 
     @app.post("/v1/homes", status_code=status.HTTP_201_CREATED)
     async def create_home(
