@@ -68,6 +68,7 @@ from hearthguard_backend.oauth_auth import (
     OAuthProvider,
     serialize_user_row,
 )
+from hearthguard_backend.reprocess import ReprocessApplyMode, ReprocessMode, ReprocessService
 from hearthguard_backend.scheduler_rules import RoutineRuleEngine
 from hearthguard_backend.tenant_auth import TenantPrincipal, TenantRole, TenantTokenService
 from hearthguard_backend.token_refresher import RefreshStatus, RingTokenRefresher
@@ -98,6 +99,7 @@ from hearthguard_core.db.models import (
 from hearthguard_core.db.queue import DurableJobQueue
 from hearthguard_core.db.session import DatabaseManager
 from hearthguard_core.schemas import TelemetryEvent, ZonePolygon
+from hearthguard_core.versions import get_vision_pipeline_version
 from hearthguard_ring_client.auth import (
     PartnerInitiatedPkceStrategy,
     PkcePair,
@@ -304,6 +306,15 @@ class AdminUserUpsertRequest(BaseModel):
     home_id: str | None = Field(default=None, max_length=64)
     org_id: str = Field(default="family_default", min_length=1, max_length=64)
     enabled: bool = True
+
+
+class ReprocessRunCreateRequest(BaseModel):
+    mode: ReprocessMode = "full_vision"
+    apply_mode: ReprocessApplyMode = "dry_run"
+    date_start: str | None = Field(default=None, max_length=16)
+    date_end: str | None = Field(default=None, max_length=16)
+    home_ids: list[str] | None = None
+    respect_vlm_opt_in: bool = True
 
 
 @dataclass
@@ -678,6 +689,11 @@ def create_app(
         dispatcher=active_notifier,
         clock=active_clock,
     )
+    reprocess_service = ReprocessService(
+        db=active_db,
+        digest_service=digest_service,
+        clock=active_clock,
+    )
     insights_service = HomeInsightsService(
         db=active_db,
         clock=active_clock,
@@ -822,6 +838,17 @@ def create_app(
             )
         return principal
 
+    async def require_platform_owner_principal(
+        authorization: str | None = Header(default=None, alias="Authorization"),
+    ) -> TenantPrincipal:
+        principal = await require_session_principal(authorization)
+        if not oauth_service.is_platform_owner(principal):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Platform owner account required for system-wide reprocessing",
+            )
+        return principal
+
     async def _authorize_home(
         home_id: str,
         authorization: str | None,
@@ -889,6 +916,7 @@ def create_app(
                     down_tier=event.down_tier.value,
                     timestamp_ms=event.timestamp_ms,
                     payload_json=event.model_dump_json(),
+                    pipeline_version=get_vision_pipeline_version(),
                     created_at_ms=now_ms,
                 )
             )
@@ -1051,6 +1079,7 @@ def create_app(
     app.state.visits = visit_service
     app.state.rules = rule_engine
     app.state.digests = digest_service
+    app.state.reprocess = reprocess_service
     app.state.tenant_tokens = tenant_tokens
     app.state.billing = billing_service
     app.state.cost_telemetry = cost_telemetry
@@ -2760,6 +2789,7 @@ def create_app(
                 "email": principal.email,
                 "auth_provider": principal.auth_provider,
                 "can_write": principal.role in ("super_admin", "org_admin", "family_admin"),
+                "is_platform_owner": oauth_service.is_platform_owner(principal),
             },
             "homes": home_summaries,
         }
@@ -2967,6 +2997,96 @@ def create_app(
         if not deleted:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
         return {"deleted": True, "user_id": user_id}
+
+    # --- Platform Owner System-Wide Video Reprocessing & Re-Summarization ---
+
+    @app.get("/v1/admin/reprocess/overview")
+    async def admin_reprocess_overview(
+        _principal: TenantPrincipal = Depends(require_platform_owner_principal),
+    ) -> dict[str, Any]:
+        """Platform-wide pipeline version status, worker health, queue depth, and home eligibility."""
+        await _ensure_schema()
+        return await reprocess_service.get_overview()
+
+    @app.get("/v1/admin/reprocess/runs")
+    async def admin_list_reprocess_runs(
+        limit: int = Query(default=25, ge=1, le=100),
+        _principal: TenantPrincipal = Depends(require_platform_owner_principal),
+    ) -> dict[str, Any]:
+        """List recent system-wide reprocessing runs (owner-only)."""
+        await _ensure_schema()
+        runs = await reprocess_service.list_runs(limit=limit)
+        return {"runs": runs}
+
+    @app.post("/v1/admin/reprocess/runs", status_code=status.HTTP_202_ACCEPTED)
+    async def admin_create_reprocess_run(
+        body: ReprocessRunCreateRequest,
+        principal: TenantPrincipal = Depends(require_platform_owner_principal),
+    ) -> dict[str, Any]:
+        """Launch a Dry-Run Diff or Direct Commit reprocessing run across homes and dates."""
+        await _ensure_schema()
+        try:
+            run = await reprocess_service.create_run(
+                initiated_by_email=principal.email or principal.label,
+                mode=body.mode,
+                apply_mode=body.apply_mode,
+                date_start=body.date_start,
+                date_end=body.date_end,
+                home_ids=body.home_ids,
+                respect_vlm_opt_in=body.respect_vlm_opt_in,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(exc),
+            ) from exc
+        return {"run": run}
+
+    @app.get("/v1/admin/reprocess/runs/{run_id}")
+    async def admin_get_reprocess_run(
+        run_id: str,
+        _principal: TenantPrincipal = Depends(require_platform_owner_principal),
+    ) -> dict[str, Any]:
+        """Fetch live progress and per-home before/after diffs for a reprocessing run."""
+        await _ensure_schema()
+        detail = await reprocess_service.get_run_detail(run_id)
+        if detail is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Reprocess run not found"
+            )
+        return {"run": detail}
+
+    @app.post("/v1/admin/reprocess/runs/{run_id}/promote")
+    async def admin_promote_reprocess_run(
+        run_id: str,
+        _principal: TenantPrincipal = Depends(require_platform_owner_principal),
+    ) -> dict[str, Any]:
+        """Atomically promote a completed Dry-Run into live tables (silent, zero notifications)."""
+        await _ensure_schema()
+        try:
+            detail = await reprocess_service.promote_run(run_id)
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Reprocess run not found"
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        return {"run": detail}
+
+    @app.post("/v1/admin/reprocess/runs/{run_id}/cancel")
+    async def admin_cancel_reprocess_run(
+        run_id: str,
+        _principal: TenantPrincipal = Depends(require_platform_owner_principal),
+    ) -> dict[str, Any]:
+        """Cooperatively cancel a queued or running reprocessing run."""
+        await _ensure_schema()
+        try:
+            detail = await reprocess_service.cancel_run(run_id)
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Reprocess run not found"
+            ) from exc
+        return {"run": detail}
 
     @app.post("/v1/homes", status_code=status.HTTP_201_CREATED)
     async def create_home(

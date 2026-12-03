@@ -167,6 +167,7 @@ class OAuthConfig:
     apple_client_secret_override: str = ""
     session_signing_secret: str = ""
     bootstrap_admin_emails: tuple[str, ...] = ()
+    owner_admin_emails: tuple[str, ...] = ()
     allow_signup: bool = False
     session_ttl_days: int = 30
 
@@ -199,6 +200,22 @@ class OAuthConfig:
             except ValueError:
                 log.warning("oauth.invalid_bootstrap_email_skipped")
 
+        raw_owner = os.environ.get("HEARTHGUARD_OWNER_ADMIN_EMAILS", "")
+        owner_emails: list[str] = []
+        for piece in raw_owner.split(","):
+            piece_clean = piece.strip()
+            if not piece_clean:
+                continue
+            try:
+                owner_emails.append(normalize_email(piece_clean))
+            except ValueError:
+                log.warning("oauth.invalid_owner_admin_email_skipped")
+        resolved_owner_emails = (
+            tuple(dict.fromkeys(owner_emails))
+            if owner_emails
+            else tuple(dict.fromkeys(bootstrap_emails))
+        )
+
         signing = (
             os.environ.get("HEARTHGUARD_SESSION_SIGNING_SECRET", "").strip()
             or os.environ.get("HEARTHGUARD_ACK_SIGNING_SECRET", "").strip()
@@ -230,6 +247,7 @@ class OAuthConfig:
             ).strip(),
             session_signing_secret=signing,
             bootstrap_admin_emails=tuple(dict.fromkeys(bootstrap_emails)),
+            owner_admin_emails=resolved_owner_emails,
             allow_signup=allow_signup,
             session_ttl_days=ttl_days,
         )
@@ -325,6 +343,19 @@ class OAuthAuthService:
             },
             "signup_enabled": self.config.allow_signup,
         }
+
+    def is_platform_owner(self, principal: TenantPrincipal) -> bool:
+        """Fail-closed check restricting owner-only admin routes strictly to verified owner email(s)."""
+        if principal.role != "super_admin":
+            return False
+        allowed = self.config.owner_admin_emails or self.config.bootstrap_admin_emails
+        if not allowed or not principal.email:
+            return False
+        try:
+            normalized = normalize_email(principal.email)
+        except ValueError:
+            return False
+        return normalized in allowed
 
     def _prune_consumed(self, now_ms: int) -> None:
         expired = [jti for jti, exp_ms in self._consumed_jtis.items() if now_ms > exp_ms]

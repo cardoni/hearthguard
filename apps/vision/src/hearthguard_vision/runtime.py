@@ -43,7 +43,7 @@ from hearthguard_core.db.models import (
     RingAccountRow,
     VisionJobRow,
 )
-from hearthguard_core.db.queue import DurableJobQueue
+from hearthguard_core.db.queue import JOB_PRIORITY_BACKFILL, DurableJobQueue
 from hearthguard_core.db.session import DatabaseManager
 from hearthguard_core.privacy import blur_faces_standalone_bgr
 from hearthguard_core.schemas import (
@@ -59,6 +59,7 @@ from hearthguard_core.schemas import (
     TelemetryEventType,
     ZonePolygon,
 )
+from hearthguard_core.versions import get_vision_pipeline_version
 from hearthguard_ring_client.auth import (
     RingAuthConfig,
     RingRefreshGrantRevokedError,
@@ -82,8 +83,10 @@ from hearthguard_vision.inference.base import (
     DetectorPoseEngine,
     FrameInferenceResult,
 )
+from hearthguard_vision.inference.vlm import SecondOpinionVerifier
 from hearthguard_vision.overlay import encode_overlay_jpeg, render_pose_overlay_bgr
 from hearthguard_vision.pipeline import VisionPipeline
+from hearthguard_vision.reprocess_runner import execute_reprocess_home_day_job
 from hearthguard_vision.worker import ProcessedJobSummary
 
 logger = structlog.get_logger(__name__)
@@ -377,10 +380,12 @@ class MultiHomeVisionRuntime:
         clock: Clock | None = None,
         worker_id: str | None = None,
         enable_debug_overlay: bool = False,
+        vlm_delegate: SecondOpinionVerifier | None = None,
     ) -> None:
         self._db = db
         self._queue = DurableJobQueue(is_postgres=db.is_postgres)
         self._engine = engine
+        self._vlm_delegate = vlm_delegate
         self._ring_client = ring_client
         self._cipher = cipher
         self._auth_config = auth_config
@@ -874,22 +879,25 @@ class MultiHomeVisionRuntime:
         return [], snap.source_kind, 0.0
 
     async def process_one_job(
-        self, *, max_created_at_ms: int | None = None
+        self,
+        *,
+        max_created_at_ms: int | None = None,
+        max_priority: int | None = None,
     ) -> ProcessedJobSummary | None:
         """Claim and execute one runnable `vision_jobs` row (`max_created_at_ms` supports stale-only fallback)."""
         now_ms = self._clock.now_ms()
         async with self._db.session() as session, session.begin():
             if max_created_at_ms is not None:
-                stmt = (
-                    select(VisionJobRow)
-                    .where(
-                        VisionJobRow.status == "PENDING",
-                        VisionJobRow.available_at_ms <= now_ms,
-                        VisionJobRow.created_at_ms <= max_created_at_ms,
-                    )
-                    .order_by(VisionJobRow.created_at_ms.asc())
-                    .limit(1)
+                stmt = select(VisionJobRow).where(
+                    VisionJobRow.status == "PENDING",
+                    VisionJobRow.available_at_ms <= now_ms,
+                    VisionJobRow.created_at_ms <= max_created_at_ms,
                 )
+                if max_priority is not None:
+                    stmt = stmt.where(VisionJobRow.priority <= max_priority)
+                stmt = stmt.order_by(
+                    VisionJobRow.priority.asc(), VisionJobRow.created_at_ms.asc()
+                ).limit(1)
                 if self._db.is_postgres:
                     stmt = stmt.with_for_update(skip_locked=True)
                 job = (await session.execute(stmt)).scalar_one_or_none()
@@ -901,7 +909,10 @@ class MultiHomeVisionRuntime:
                     await session.flush()
             else:
                 job = await self._queue.claim_next_job(
-                    session, worker_id=self._worker_id, now_ms=now_ms
+                    session,
+                    worker_id=self._worker_id,
+                    now_ms=now_ms,
+                    max_priority=max_priority,
                 )
             if job is None:
                 return None
@@ -1028,6 +1039,7 @@ class MultiHomeVisionRuntime:
                         detection_summary=detection_summary,
                         events_json=json.dumps(events_list or []),
                         error_message=error_message,
+                        pipeline_version=get_vision_pipeline_version(),
                         created_at_ms=now_ms,
                         analyzed_at_ms=analyzed_at_ms,
                     )
@@ -1049,12 +1061,44 @@ class MultiHomeVisionRuntime:
                 existing.detection_summary = detection_summary
                 existing.events_json = json.dumps(events_list or [])
                 existing.error_message = error_message
+                existing.pipeline_version = get_vision_pipeline_version()
                 if analyzed_at_ms is not None:
                     existing.analyzed_at_ms = analyzed_at_ms
+
+    async def _drain_live_jobs_before_backfill(self, *, max_jobs: int = 3) -> int:
+        """Process any waiting higher-priority live jobs before continuing backfill clips."""
+        drained = 0
+        for _ in range(max_jobs):
+            async with self._db.session() as session:
+                has_live = await self._queue.has_higher_priority_pending(
+                    session,
+                    priority_lt=JOB_PRIORITY_BACKFILL,
+                    now_ms=self._clock.now_ms(),
+                )
+            if not has_live:
+                break
+            summary = await self.process_one_job(max_priority=JOB_PRIORITY_BACKFILL - 1)
+            if summary is None:
+                break
+            drained += 1
+        return drained
 
     async def _execute_claimed_job(
         self, job: VisionJobRow
     ) -> tuple[ProcessedJobSummary, str | None]:
+        if job.job_type == "reprocess_home_day":
+            return await execute_reprocess_home_day_job(
+                db=self._db,
+                engine=self._engine,
+                ring_client=self._ring_client,
+                read_token_fn=self._read_ring_access_token,
+                recover_401_fn=self._recover_ring_token_401,
+                clock=self._clock,
+                job=job,
+                vlm_delegate=self._vlm_delegate,
+                drain_live_jobs_fn=self._drain_live_jobs_before_backfill,
+            )
+
         pipeline = await self._sync_home_pipeline(job.home_id)
         payload: dict[str, Any] = json.loads(job.payload_json) if job.payload_json else {}
         chunk_key = self._build_chunk_key(job, payload)
@@ -1686,6 +1730,7 @@ class MultiHomeVisionRuntime:
         details = {
             "worker_id": self._worker_id,
             "model_name": self.model_name,
+            "vision_pipeline_version": get_vision_pipeline_version(),
             "jobs_processed": self.jobs_processed_total,
             "homes_loaded": len(self._homes),
             "token_cipher_ok": self._token_cipher_ok,

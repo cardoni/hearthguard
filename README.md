@@ -23,6 +23,26 @@
   make fly-deploy-web NEXT_PUBLIC_APP_URL=https://hearthguard.fly.dev NEXT_PUBLIC_API_BASE_URL=https://<your-backend-host>
   ```
 
+## Platform Admin Reprocessing & Pipeline Versioning
+
+Platform owners can re-classify recent Ring cloud clips and re-summarize platform telemetry from the owner-only `/admin` dashboard whenever vision or backend summarization improvements ship:
+
+1. **Restrict owner access via Fly secrets (never commit real emails):**
+   ```bash
+   flyctl secrets set HEARTHGUARD_OWNER_ADMIN_EMAILS="owner@example.com" --app hearthguard-backend
+   ```
+   (If unset, `HEARTHGUARD_OWNER_ADMIN_EMAILS` falls back to `HEARTHGUARD_BOOTSTRAP_ADMIN_EMAILS`. Only verified OIDC sessions matching this allowlist can view `/admin` or call `/v1/admin/reprocess/*`.)
+
+2. **Bump the pipeline version when deploying algorithm tweaks:**
+   - Update `VISION_PIPELINE_VERSION` (for ONNX, pose, geometry, tracking, mobility, or fall state-machine changes) and/or `SUMMARY_PIPELINE_VERSION` (for daily digest, visit, or insight changes) in [`packages/core/src/hearthguard_core/versions.py`](packages/core/src/hearthguard_core/versions.py).
+   - You can also override versions at runtime via `HEARTHGUARD_VISION_PIPELINE_VERSION`, `HEARTHGUARD_SUMMARY_PIPELINE_VERSION`, or append a commit suffix with `HEARTHGUARD_GIT_SHA`.
+   - After deploying, `/admin` automatically highlights stale clips and digests from the past 2 days and lets you launch a **`full_vision`** (Ring cloud clips decoded strictly video-only in memory) or **`resummarize_only`** (fast backend rules/digest refresh) run.
+
+3. **Dry-Run Diff -> Promote safety workflow:**
+   - Runs default to **Dry-Run Diff** over today & yesterday so you can inspect per-home before/after metrics, false-alarm suppression rates, and daily summary narrative diffs before clicking **Promote**.
+   - Live safety alerts (`priority=0`) always preempt background reprocessing (`priority=100`).
+   - Reprocessing is strictly silent (never triggers Twilio SMS/voice alerts or resends nightly digests), preserves human-acknowledged incidents and audit logs, and respects each home's opt-in face-blurred VLM setting.
+
 ## Local Quickstart
 
 ```bash

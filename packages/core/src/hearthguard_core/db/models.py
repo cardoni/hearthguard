@@ -111,12 +111,15 @@ class VisionJobRow(Base):
     """Durable Postgres job queue consumed via `FOR UPDATE SKIP LOCKED` + `LISTEN/NOTIFY`."""
 
     __tablename__ = "vision_jobs"
-    __table_args__ = (Index("ix_vision_jobs_claim", "status", "available_at_ms", "created_at_ms"),)
+    __table_args__ = (
+        Index("ix_vision_jobs_claim", "status", "priority", "available_at_ms", "created_at_ms"),
+    )
 
     job_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     home_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     camera_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     job_type: Mapped[str] = mapped_column(String(48), nullable=False)
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, default=10)
     payload_json: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="PENDING")
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -147,6 +150,8 @@ class TelemetryEventRow(Base):
     down_tier: Mapped[str] = mapped_column(String(32), nullable=False, default="NONE")
     timestamp_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
     payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+    pipeline_version: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    reprocess_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     created_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
 
@@ -404,6 +409,8 @@ class DailyDigestRow(Base):
     summary_text: Mapped[str] = mapped_column(Text, nullable=False)
     metrics_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     delivered_channels_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    pipeline_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    reprocess_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     sent_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
     notified_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
@@ -558,6 +565,9 @@ class AnalyzedMediaChunkRow(Base):
     detection_summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
     events_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pipeline_version: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    reprocess_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    reprocessed_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     created_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
     analyzed_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
@@ -594,6 +604,83 @@ class UserAccountRow(Base):
     last_login_provider: Mapped[str | None] = mapped_column(String(24), nullable=True)
     created_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
     updated_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class ReprocessRunRow(Base):
+    """Owner-initiated platform reprocessing run (Dry-Run Diff -> Promote or Direct Commit)."""
+
+    __tablename__ = "reprocess_runs"
+    __table_args__ = (Index("ix_reprocess_runs_status_created", "status", "created_at_ms"),)
+
+    run_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    initiated_by_email: Mapped[str] = mapped_column(String(256), nullable=False)
+    mode: Mapped[str] = mapped_column(String(32), nullable=False, default="full_vision")
+    apply_mode: Mapped[str] = mapped_column(String(24), nullable=False, default="dry_run")
+    target_scope: Mapped[str] = mapped_column(String(24), nullable=False, default="all_homes")
+    target_home_ids_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    date_start: Mapped[str] = mapped_column(String(16), nullable=False)
+    date_end: Mapped[str] = mapped_column(String(16), nullable=False)
+    respect_vlm_opt_in: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    target_vision_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_summary_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="QUEUED", index=True)
+    items_total: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    items_done: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    items_failed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    clips_found: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    clips_processed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    clips_skipped_no_media: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    frames_analyzed: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    inference_cpu_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    egress_mb: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    vlm_calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    summary_diff_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    started_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    completed_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    promoted_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+
+class ReprocessRunItemRow(Base):
+    """Per-(home, local_date) work item and staged Dry-Run diff for a ReprocessRunRow."""
+
+    __tablename__ = "reprocess_run_items"
+    __table_args__ = (
+        Index("ix_reprocess_items_run_status", "run_id", "status"),
+        Index("ix_reprocess_items_home_date", "home_id", "local_date"),
+    )
+
+    item_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    run_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("reprocess_runs.run_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    home_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("homes.home_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    local_date: Mapped[str] = mapped_column(String(16), nullable=False)
+    window_start_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    window_end_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="PENDING")
+    clips_found: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    clips_processed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    clips_skipped_no_media: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    frames_analyzed: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    inference_cpu_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    egress_mb: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    vlm_calls: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    vlm_opted_in: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    before_metrics_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    after_metrics_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    diff_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    staged_payload_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    completed_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    promoted_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
 
 def row_to_dict(row: Base) -> dict[str, Any]:
