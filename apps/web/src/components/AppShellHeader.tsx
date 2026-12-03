@@ -195,6 +195,20 @@ export function AppShellHeader() {
                 >
                   System Diagnostics
                 </Link>
+                {principal?.is_platform_owner && (
+                  <Link
+                    id="nav-admin"
+                    href="/admin"
+                    className={`nav-link nav-link-secondary ${
+                      pathname === "/admin" || pathname.startsWith("/admin/")
+                        ? "nav-link-active"
+                        : ""
+                    }`}
+                    aria-current={pathname === "/admin" ? "page" : undefined}
+                  >
+                    Platform Admin
+                  </Link>
+                )}
               </nav>
             </div>
           )}

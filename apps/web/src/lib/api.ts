@@ -30,6 +30,7 @@ export interface SessionPrincipal {
   email?: string | null;
   auth_provider?: string | null;
   can_write: boolean;
+  is_platform_owner?: boolean;
 }
 
 export interface SessionHomeSummary {
@@ -1507,4 +1508,251 @@ export async function deleteHomeUser(
   if (!res.ok) {
     throw new Error(await parseError(res, "Unable to remove family sign-in email"));
   }
+}
+
+// --- Platform Owner System-Wide Video Reprocessing & Re-Summarization ---
+
+export type ReprocessMode = "full_vision" | "resummarize_only";
+export type ReprocessApplyMode = "dry_run" | "commit";
+
+export interface AdminReprocessHomeInfo {
+  home_id: string;
+  display_name: string;
+  org_id: string;
+  timezone: string;
+  camera_count: number;
+  recording_camera_count: number;
+  ring_linked: boolean;
+  vlm_enabled: boolean;
+  scene_hazards_enabled: boolean;
+  chunks_last_2d: number;
+  stale_chunks_last_2d: number;
+}
+
+export interface AdminReprocessOverview {
+  vision_pipeline_version: string;
+  summary_pipeline_version: string;
+  default_date_start: string;
+  default_date_end: string;
+  worker_health: {
+    service_name: string;
+    online: boolean;
+    age_sec: number | null;
+    model_name?: string | null;
+    details: Record<string, unknown>;
+  };
+  queue_depth: {
+    live_pending: number;
+    backfill_pending: number;
+    processing: number;
+  };
+  version_breakdown: {
+    chunks_last_2d_total: number;
+    chunks_stale_count: number;
+    chunks_by_version: Record<string, number>;
+    digests_last_2d_total: number;
+    digests_stale_count: number;
+    digests_by_version: Record<string, number>;
+  };
+  homes: AdminReprocessHomeInfo[];
+}
+
+export interface ReprocessMetricsSnapshot {
+  telemetry_event_count: number;
+  activity_event_count: number;
+  overnight_trips: number;
+  night_bed_exits: number;
+  visit_count: number;
+  near_miss_count: number;
+  existing_incident_count: number;
+  false_alarm_count: number;
+  candidate_incident_count: number;
+  avg_gait_speed_m_s: number | null;
+  sit_to_stand_count: number;
+  support_leaning_count: number;
+  room_activity_counts: Record<string, number>;
+  digest_narrative: string;
+  digest_summary_text: string;
+  pipeline_versions_present: string[];
+}
+
+export interface ReprocessItemDiff {
+  telemetry_event_delta?: number;
+  activity_event_delta?: number;
+  overnight_trips_delta?: number;
+  visit_delta?: number;
+  near_miss_delta?: number;
+  sit_to_stand_delta?: number;
+  support_leaning_delta?: number;
+  gait_speed_delta_m_s?: number | null;
+  digest_changed?: boolean;
+  narrative_changed?: boolean;
+  prior_false_alarms?: number;
+  still_triggered_false_alarms?: number;
+  suppressed_false_alarms?: number;
+  candidate_incident_triggers?: number;
+  new_unmatched_candidate_incidents?: number;
+}
+
+export interface ReprocessRunItem {
+  item_id: string;
+  home_id: string;
+  home_display_name: string;
+  local_date: string;
+  window_start_ms: number;
+  window_end_ms: number;
+  status: string;
+  clips_found: number;
+  clips_processed: number;
+  clips_skipped_no_media: number;
+  frames_analyzed: number;
+  inference_cpu_ms: number;
+  egress_mb: number;
+  vlm_calls: number;
+  vlm_opted_in: boolean;
+  before_metrics: ReprocessMetricsSnapshot;
+  after_metrics: ReprocessMetricsSnapshot;
+  diff: ReprocessItemDiff;
+  can_promote: boolean;
+  error_message: string | null;
+  created_at_ms: number;
+  completed_at_ms: number | null;
+  promoted_at_ms: number | null;
+}
+
+export interface ReprocessRun {
+  run_id: string;
+  initiated_by_email: string;
+  mode: ReprocessMode;
+  apply_mode: ReprocessApplyMode;
+  target_scope: "all_homes" | "selected_homes" | string;
+  target_home_ids: string[];
+  date_start: string;
+  date_end: string;
+  respect_vlm_opt_in: boolean;
+  target_vision_version: string;
+  target_summary_version: string;
+  status: "QUEUED" | "RUNNING" | "COMPLETED" | "PROMOTED" | "FAILED" | "CANCELLED" | string;
+  items_total: number;
+  items_done: number;
+  items_failed: number;
+  clips_found: number;
+  clips_processed: number;
+  clips_skipped_no_media: number;
+  frames_analyzed: number;
+  inference_cpu_ms: number;
+  egress_mb: number;
+  vlm_calls: number;
+  summary_diff: Record<string, number>;
+  error_message: string | null;
+  created_at_ms: number;
+  started_at_ms: number | null;
+  completed_at_ms: number | null;
+  promoted_at_ms: number | null;
+  items?: ReprocessRunItem[];
+}
+
+export async function fetchAdminReprocessOverview(
+  accessToken: string
+): Promise<AdminReprocessOverview> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/admin/reprocess/overview`, {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to load platform admin overview"));
+  }
+  return (await res.json()) as AdminReprocessOverview;
+}
+
+export async function fetchAdminReprocessRuns(
+  accessToken: string,
+  limit = 25
+): Promise<ReprocessRun[]> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/admin/reprocess/runs?limit=${limit}`, {
+    headers: authHeaders(accessToken),
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to load reprocessing runs"));
+  }
+  const data = (await res.json()) as { runs: ReprocessRun[] };
+  return data.runs;
+}
+
+export async function fetchAdminReprocessRunDetail(
+  runId: string,
+  accessToken: string
+): Promise<ReprocessRun> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/v1/admin/reprocess/runs/${encodeURIComponent(runId)}`,
+    {
+      headers: authHeaders(accessToken),
+      cache: "no-store",
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to load reprocessing run details"));
+  }
+  const data = (await res.json()) as { run: ReprocessRun };
+  return data.run;
+}
+
+export async function createAdminReprocessRun(
+  payload: {
+    mode: ReprocessMode;
+    apply_mode: ReprocessApplyMode;
+    date_start: string;
+    date_end: string;
+    home_ids?: string[] | null;
+    respect_vlm_opt_in?: boolean;
+  },
+  accessToken: string
+): Promise<ReprocessRun> {
+  const res = await fetch(`${getApiBaseUrl()}/v1/admin/reprocess/runs`, {
+    method: "POST",
+    headers: authHeaders(accessToken),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to start reprocessing run"));
+  }
+  const data = (await res.json()) as { run: ReprocessRun };
+  return data.run;
+}
+
+export async function promoteAdminReprocessRun(
+  runId: string,
+  accessToken: string
+): Promise<ReprocessRun> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/v1/admin/reprocess/runs/${encodeURIComponent(runId)}/promote`,
+    {
+      method: "POST",
+      headers: authHeaders(accessToken),
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to promote dry-run results"));
+  }
+  const data = (await res.json()) as { run: ReprocessRun };
+  return data.run;
+}
+
+export async function cancelAdminReprocessRun(
+  runId: string,
+  accessToken: string
+): Promise<ReprocessRun> {
+  const res = await fetch(
+    `${getApiBaseUrl()}/v1/admin/reprocess/runs/${encodeURIComponent(runId)}/cancel`,
+    {
+      method: "POST",
+      headers: authHeaders(accessToken),
+    }
+  );
+  if (!res.ok) {
+    throw new Error(await parseError(res, "Unable to cancel reprocessing run"));
+  }
+  const data = (await res.json()) as { run: ReprocessRun };
+  return data.run;
 }

@@ -15,6 +15,19 @@ from hearthguard_core.db.models import VisionJobRow, WebhookDedupeRow
 
 VISION_NOTIFY_CHANNEL = "hearthguard_vision_jobs"
 
+JOB_PRIORITY_LIVE = 0
+JOB_PRIORITY_NORMAL = 10
+JOB_PRIORITY_BACKFILL = 100
+
+
+def default_priority_for_job_type(job_type: str) -> int:
+    """Assign live safety jobs highest priority so backfill never blocks real-time fall alerts."""
+    if job_type in ("motion_human", "snapshot_watch", "synthetic_demo"):
+        return JOB_PRIORITY_LIVE
+    if job_type == "reprocess_home_day":
+        return JOB_PRIORITY_BACKFILL
+    return JOB_PRIORITY_NORMAL
+
 
 class DurableJobQueue:
     """Postgres-native durable job queue (`ON CONFLICT DO NOTHING`, `SKIP LOCKED`, `NOTIFY`).
@@ -38,6 +51,7 @@ class DurableJobQueue:
         job_type: str | None,
         payload: dict[str, Any],
         now_ms: int,
+        priority: int | None = None,
     ) -> tuple[bool, str | None]:
         """Atomically record `request_id` and enqueue a vision job in one DB transaction.
 
@@ -71,11 +85,15 @@ class DurableJobQueue:
         job_id: str | None = None
         if job_type is not None and camera_id is not None:
             job_id = str(uuid4())
+            resolved_priority = (
+                priority if priority is not None else default_priority_for_job_type(job_type)
+            )
             job = VisionJobRow(
                 job_id=job_id,
                 home_id=home_id,
                 camera_id=camera_id,
                 job_type=job_type,
+                priority=resolved_priority,
                 payload_json=json.dumps(payload),
                 status="PENDING",
                 attempts=0,
@@ -102,14 +120,19 @@ class DurableJobQueue:
         payload: dict[str, Any],
         now_ms: int,
         available_at_ms: int | None = None,
+        priority: int | None = None,
     ) -> str:
-        """Enqueue a standalone vision job (e.g., history-poll fallback or WATCH snapshot)."""
+        """Enqueue a standalone vision job (e.g., history-poll fallback, WATCH snapshot, or backfill)."""
         job_id = str(uuid4())
+        resolved_priority = (
+            priority if priority is not None else default_priority_for_job_type(job_type)
+        )
         job = VisionJobRow(
             job_id=job_id,
             home_id=home_id,
             camera_id=camera_id,
             job_type=job_type,
+            priority=resolved_priority,
             payload_json=json.dumps(payload),
             status="PENDING",
             attempts=0,
@@ -131,14 +154,18 @@ class DurableJobQueue:
         *,
         worker_id: str,
         now_ms: int,
+        max_priority: int | None = None,
+        min_priority: int | None = None,
     ) -> VisionJobRow | None:
-        """Claim one runnable PENDING job using `FOR UPDATE SKIP LOCKED` on Postgres."""
-        stmt = (
-            select(VisionJobRow)
-            .where(VisionJobRow.status == "PENDING", VisionJobRow.available_at_ms <= now_ms)
-            .order_by(VisionJobRow.created_at_ms.asc())
-            .limit(1)
+        """Claim one runnable PENDING job ordered by `(priority ASC, created_at_ms ASC)`."""
+        stmt = select(VisionJobRow).where(
+            VisionJobRow.status == "PENDING", VisionJobRow.available_at_ms <= now_ms
         )
+        if max_priority is not None:
+            stmt = stmt.where(VisionJobRow.priority <= max_priority)
+        if min_priority is not None:
+            stmt = stmt.where(VisionJobRow.priority >= min_priority)
+        stmt = stmt.order_by(VisionJobRow.priority.asc(), VisionJobRow.created_at_ms.asc()).limit(1)
         if self._is_postgres:
             stmt = stmt.with_for_update(skip_locked=True)
 
@@ -152,6 +179,27 @@ class DurableJobQueue:
         row.attempts += 1
         await session.flush()
         return row
+
+    async def has_higher_priority_pending(
+        self,
+        session: AsyncSession,
+        *,
+        priority_lt: int,
+        now_ms: int,
+    ) -> bool:
+        """Return True if any live/higher-priority PENDING job is ready to run right now."""
+        found = (
+            await session.execute(
+                select(VisionJobRow.job_id)
+                .where(
+                    VisionJobRow.status == "PENDING",
+                    VisionJobRow.priority < priority_lt,
+                    VisionJobRow.available_at_ms <= now_ms,
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        return found is not None
 
     async def complete_job(self, session: AsyncSession, *, job_id: str, now_ms: int) -> None:
         row = await session.get(VisionJobRow, job_id)
