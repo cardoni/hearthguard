@@ -26,10 +26,13 @@
 ## Local Quickstart
 
 ```bash
-make sync       # Installs Python 3.12 + workspace deps via uv
-make ci         # Runs lint, strict mypy, pytest, and `make eval`
-make eval       # Generates eval/reports/eval_report.md and eval_report.json
+make sync            # Installs Python 3.12 + workspace deps via uv
+make ci              # Runs lint, strict mypy, pytest, and `make eval`
+make eval            # Generates eval/reports/eval_report.md and eval_report.json
+make fetch-omnifall  # Optional: fetches pinned OmniFall splits locally (see eval/README.md)
 ```
+
+See [eval/README.md](eval/README.md) for the OmniFall 16-class taxonomy mapping, per-split license ledger, reproduction guide, baseline vs. tuned metrics, and wild holdout results.
 
 ## Architecture Decision Records
 

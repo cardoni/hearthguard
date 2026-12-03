@@ -21,7 +21,12 @@ Commercial-use compliance ledger for HearthGuard. **Zero AGPL-3.0 code or non-co
 
 | Dataset | Use Allowed | Commercial Bundling | Notes |
 |---|---|---|---|
+| **OmniFall Annotations & Splits** (`simplexsigil2/omnifall` @ `83572a37b9e3`) | Local / internal algorithm evaluation only | **PROHIBITED** | **CC BY-NC-SA 4.0**. 16-class temporal annotations and CS/CV/Syn splits. Never train production weights or redistribute clips. |
+| **OmniFall OF-Syn** (12k AV1 synthetic videos) | Local / internal algorithm evaluation only | **PROHIBITED** | **CC BY-NC-SA 4.0** (hosted on `simplexsigil2/omnifall`). Demographic & camera-viewpoint stress testing only; never ship or redistribute. |
+| **OmniFall OF-Staged — GMDCSA24** (160 videos) | Local / internal algorithm evaluation only | **PROHIBITED** | Repository license **MIT**; human footage is gitignored and never redistributed or trained into production weights. |
+| **OmniFall OF-Staged — CAUCAFall / EDF / OCCU** | Local / internal algorithm evaluation only | **PROHIBITED** | **CC BY 4.0** (Mendeley / Zenodo). Local evaluation only; never redistribute raw clips. |
+| **OmniFall OF-Staged — Le2i / MCFD / UP-Fall / CMDFall** | Local / internal algorithm evaluation only | **PROHIBITED** | **CC BY-NC-SA 3.0** (Le2i) / academic research-only (MCFD, UP-Fall, gated CMDFall). Obtain from original authors; never redistribute. |
+| **OmniFall OF-ItW — OOPS-Fall** (818 wild videos) | Local wild holdout evaluation only | **PROHIBITED** | **CC BY-NC-SA 4.0** (non-commercial research/educational only). Strictly held out — never tune on or redistribute. |
 | **UR Fall Detection (URFD)** | Local offline algorithm evaluation only | **PROHIBITED** | Verify University of Rzeszów academic license before download; never train production weights or ship clips. |
-| **Le2i / ImViA Fall Dataset** | Local offline algorithm evaluation only | **PROHIBITED** | Academic benchmarking only; short clips extended via synthetic long-lie harness. |
-| **HearthGuard Synthetic Scenarios** | CI, unit tests, `make eval` baseline | Permitted (generated in-repo) | Deterministic procedural pose & MP4 scenarios in `eval/synthetic_scenarios.py`. |
+| **HearthGuard Synthetic Scenarios & Scenario Matrix** | CI, unit tests, `make eval` baseline | Permitted (generated in-repo) | Deterministic procedural pose & MP4 scenarios in `eval/synthetic_scenarios.py` and `eval/scenario_matrix.py` (prompt/seed catalog in `eval/synthetic_prompts.json`). |
 | **Owner-Recorded Staged Clips** | Private local/encrypted evaluation only | Never committed to git | Consent-recorded clips from a test residence (gitignored under `eval/datasets/private/`). |

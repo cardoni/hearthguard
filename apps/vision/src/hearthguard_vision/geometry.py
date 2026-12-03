@@ -101,6 +101,7 @@ class GroundPlaneCalibrator:
         # Linear radial vertical tilt: theta_vert(x) = t_c0 + t_cx * (x - 0.5)
         self._tilt_coeffs: tuple[float, float] = (0.0, default_radial_tilt_deg_at_edge * 2.0)
         self._torso_to_height_ratio: float = 0.34
+        self._cold_start_height_scale: float = 1.0
         self._calibrated: bool = False
 
     @property
@@ -140,6 +141,13 @@ class GroundPlaneCalibrator:
             self._samples.pop(0)
         if len(self._samples) >= 8:
             self._refit()
+        elif len(self._samples) >= 3:
+            c0, cx, cy = self._h_coeffs
+            ratios = [
+                s.standing_height / max(c0 + cx * s.foot_x + cy * s.foot_y, 0.12)
+                for s in self._samples
+            ]
+            self._cold_start_height_scale = float(np.clip(np.median(ratios), 0.55, 2.2))
 
     def _refit(self) -> None:
         xs = np.array([s.foot_x for s in self._samples], dtype=np.float64)
@@ -166,13 +174,16 @@ class GroundPlaneCalibrator:
 
         ratios = ts / np.maximum(hs, 1e-4)
         self._torso_to_height_ratio = float(np.clip(np.median(ratios), 0.22, 0.48))
+        self._cold_start_height_scale = 1.0
         self._calibrated = True
 
     def expected_standing_height(self, point: Point2D) -> float:
         """Expected normalized standing person height when feet rest at `point`."""
         c0, cx, cy = self._h_coeffs
         pred = c0 + cx * point.x + cy * point.y
-        return float(np.clip(pred, 0.12, 0.85))
+        if not self._calibrated:
+            pred *= self._cold_start_height_scale
+        return float(np.clip(pred, 0.12, 0.92))
 
     def expected_standing_torso_len(self, point: Point2D) -> float:
         return self.expected_standing_height(point) * self._torso_to_height_ratio
@@ -226,6 +237,7 @@ class ZoneClassifier:
         pose: Pose17 | None,
         *,
         is_horizontal: bool = False,
+        extra_furniture_zones: Sequence[ZonePolygon] = (),
     ) -> ZoneAssessment:
         """Classify person location using ankles/ground-contact for doorways & elevation-aware furniture."""
         ground_pt = pose.ground_contact_point(bbox) if pose is not None else bbox.bottom_center
@@ -239,10 +251,10 @@ class ZoneClassifier:
                 if matched_door_id is None:
                     matched_door_id = zone.zone_id
 
-        # 2. Furniture overlap + 2D floor-elevation check.
+        # 2. Furniture overlap + 2D floor-elevation check (configured zones + auto-detected bed/couch).
         max_furn_overlap = 0.0
         best_furn_zone: ZonePolygon | None = None
-        for zone in self._zones:
+        for zone in (*self._zones, *extra_furniture_zones):
             if zone.zone_type not in self._FURNITURE_TYPES:
                 continue
             ov = bbox_polygon_overlap_ratio(bbox, zone)
