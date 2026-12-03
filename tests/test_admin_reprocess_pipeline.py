@@ -10,13 +10,14 @@ from datetime import UTC, datetime
 from typing import Any
 
 import av
+import cv2
 import httpx
 import jwt
 import numpy as np
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from numpy.typing import NDArray
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from hearthguard_backend.app import create_app
 from hearthguard_backend.notifiers import FakeNotificationDispatcher
@@ -755,4 +756,174 @@ async def test_live_safety_job_preempts_backfill_and_cancel_drains_queue() -> No
             )
             assert len(pending_reprocess) == 0
 
+    await db.dispose()
+
+
+@pytest.mark.asyncio
+async def test_create_run_enforces_parent_fk_order_and_snapshot_fallback_on_403() -> None:
+    """Enforce SQLite FK constraints (mirroring Postgres) and test 403 -> snapshot fallback."""
+    db = DatabaseManager("sqlite+aiosqlite:///:memory:")
+
+    def _enable_sqlite_fk(dbapi_conn: Any, _conn_record: Any) -> None:
+        cursor = dbapi_conn.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    event.listen(db.engine.sync_engine, "connect", _enable_sqlite_fk)
+    await db.create_schema()
+
+    base_ms = int(datetime(2026, 12, 2, 20, 0, tzinfo=UTC).timestamp() * 1000)
+    clip_start_ms = int(datetime(2026, 12, 2, 18, 0, tzinfo=UTC).timestamp() * 1000)
+    clock = SimulatedClock(start_ms=base_ms)
+    cipher = TokenCipher({"k1": base64.b64decode(generate_encryption_key_b64())}, primary_kid="k1")
+    secret = "test-owner-session-secret-32bytes"
+
+    img = np.full((120, 160, 3), 90, dtype=np.uint8)
+    ok, enc_buf = cv2.imencode(".jpg", img)
+    assert ok
+    snap_jpeg = enc_buf.tobytes()
+
+    def _mock_ring_403_clip(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/history/devices/cam_403/events":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "hist_403_001",
+                            "type": "recording_available",
+                            "attributes": {
+                                "sub_type": "human",
+                                "start": clip_start_ms,
+                                "end": clip_start_ms + 10_000,
+                            },
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/v1/devices/cam_403/media/video/download":
+            return httpx.Response(403, json={"errors": [{"status": "403", "code": "FORBIDDEN"}]})
+        if request.url.path == "/v1/devices/cam_403/media/image/download":
+            return httpx.Response(200, content=snap_jpeg, headers={"Content-Type": "image/jpeg"})
+        return httpx.Response(404)
+
+    ring_http = httpx.AsyncClient(transport=httpx.MockTransport(_mock_ring_403_clip))
+    ring_client = RingPartnerClient(http_client=ring_http)
+
+    async with db.session() as session, session.begin():
+        session.add(
+            UserAccountRow(
+                user_id="u_owner",
+                email="owner@example.com",
+                display_name="Owner",
+                role="super_admin",
+                org_id="family_default",
+                enabled=True,
+                created_at_ms=base_ms,
+                updated_at_ms=base_ms,
+            )
+        )
+        session.add(
+            HomeRow(
+                home_id="home_fk",
+                org_id="family_default",
+                display_name="FK Guarded Home",
+                timezone="America/Los_Angeles",
+                created_at_ms=base_ms - 86_400_000,
+                updated_at_ms=base_ms,
+            )
+        )
+        await session.flush()
+        session.add(
+            RingAccountRow(
+                ring_account_id="ring_fk",
+                home_id="home_fk",
+                org_id="family_default",
+                auth_status="ACTIVE",
+                access_token_enc=cipher.encrypt("tok_fk", aad="ring_fk").ciphertext_b64,
+                refresh_token_enc=cipher.encrypt("ref_fk", aad="ring_fk").ciphertext_b64,
+                token_kid="k1",
+                token_version=1,
+                expires_at_ms=base_ms + 3_600_000,
+                last_refresh_at_ms=base_ms,
+                created_at_ms=base_ms,
+                updated_at_ms=base_ms,
+            )
+        )
+        await session.flush()
+        session.add(
+            CameraRow(
+                camera_id="cam_403",
+                home_id="home_fk",
+                ring_account_id="ring_fk",
+                org_id="family_default",
+                room_name="Hallway",
+                online_status="online",
+                recording_access_enabled=True,
+                created_at_ms=base_ms - 86_400_000,
+                updated_at_ms=base_ms,
+            )
+        )
+
+    app = create_app(
+        db=db,
+        clock=clock,
+        cipher=cipher,
+        ring_client=ring_client,
+        admin_api_key="test-admin-key",
+        internal_api_key="test-internal-key",
+        oauth_config=OAuthConfig(
+            session_signing_secret=secret,
+            owner_admin_emails=("owner@example.com",),
+        ),
+        enable_background_tasks=False,
+    )
+    owner_tok = _mint_session_jwt(
+        secret=secret, user_id="u_owner", email="owner@example.com", now_sec=int(time.time())
+    )
+    headers = {"Authorization": f"Bearer {owner_tok}"}
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/v1/admin/reprocess/runs",
+            json={
+                "mode": "full_vision",
+                "apply_mode": "dry_run",
+                "date_start": "2026-12-01",
+                "date_end": "2026-12-02",
+            },
+            headers=headers,
+        )
+        assert resp.status_code == 202
+        run_id = resp.json()["run"]["run_id"]
+        assert resp.json()["run"]["items_total"] == 2
+
+        runtime = MultiHomeVisionRuntime(
+            db=db,
+            engine=_StandingPersonEngine(),
+            ring_client=ring_client,
+            cipher=cipher,
+            auth_config=RingAuthConfig(
+                client_id="c",
+                client_secret="s",
+                redirect_uri="http://localhost:8080/auth/ring/callback",
+            ),
+            clock=clock,
+            worker_id="vision-test-403-fallback",
+        )
+        # Process both queued home-day jobs
+        assert await runtime.process_one_job() is not None
+        assert await runtime.process_one_job() is not None
+
+        detail_resp = await client.get(f"/v1/admin/reprocess/runs/{run_id}", headers=headers)
+        assert detail_resp.status_code == 200
+        detail = detail_resp.json()["run"]
+        assert detail["status"] == "COMPLETED"
+        # Clip returned 403 -> automatically fell back to historical snapshot (1 frame analyzed!)
+        assert detail["clips_processed"] == 1
+        assert detail["frames_analyzed"] == 1
+        await runtime.aclose()
+
+    await ring_http.aclose()
     await db.dispose()

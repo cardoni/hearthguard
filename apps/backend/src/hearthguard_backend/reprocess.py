@@ -589,6 +589,7 @@ class ReprocessService:
                 created_at_ms=now_ms,
             )
             session.add(run)
+            await session.flush()
             for item in item_rows:
                 session.add(item)
             await session.flush()
