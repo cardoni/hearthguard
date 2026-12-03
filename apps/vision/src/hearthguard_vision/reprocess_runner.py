@@ -22,6 +22,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+import cv2
+import numpy as np
 import structlog
 from sqlalchemy import select
 
@@ -37,6 +39,7 @@ from hearthguard_core.db.models import (
 from hearthguard_core.db.session import DatabaseManager
 from hearthguard_core.schemas import (
     CameraProvider,
+    FrameMetadata,
     PowerSource,
     TelemetryEvent,
     TelemetryEventType,
@@ -475,32 +478,83 @@ async def execute_reprocess_home_day_job(
                     error=str(dl_exc),
                 )
 
-            if not clip_bytes:
-                clips_skipped += 1
-                continue
+            decoded_frames: list[VideoFrame] = []
+            resolved_source_kind = "ring_clip"
+            if clip_bytes:
+                total_egress_mb += len(clip_bytes) / (1024.0 * 1024.0)
+                try:
+                    decoded_frames = await asyncio.to_thread(
+                        decode_clip_bytes_video_only,
+                        clip_bytes,
+                        camera_id=clip.camera_id,
+                        home_id=home_id,
+                        org_id=cam_row.org_id,
+                        base_timestamp_ms=clip.start_ms,
+                        target_fps=3.0,
+                        max_frames=24,
+                        provider=CameraProvider.RING_PARTNER,
+                    )
+                except Exception as dec_exc:
+                    logger.warning(
+                        "reprocess_clip_decode_failed",
+                        run_id=run_id,
+                        camera_id=clip.camera_id,
+                        error=str(dec_exc),
+                    )
+                    decoded_frames = []
 
-            total_egress_mb += len(clip_bytes) / (1024.0 * 1024.0)
-            try:
-                decoded_frames = await asyncio.to_thread(
-                    decode_clip_bytes_video_only,
-                    clip_bytes,
-                    camera_id=clip.camera_id,
-                    home_id=home_id,
-                    org_id=cam_row.org_id,
-                    base_timestamp_ms=clip.start_ms,
-                    target_fps=3.0,
-                    max_frames=24,
-                    provider=CameraProvider.RING_PARTNER,
-                )
-            except Exception as dec_exc:
-                logger.warning(
-                    "reprocess_clip_decode_failed",
-                    run_id=run_id,
-                    camera_id=clip.camera_id,
-                    error=str(dec_exc),
-                )
-                clips_skipped += 1
-                continue
+            # Fallback: if Ring `/media/video/download` returned 403/404 or empty, try historical snapshot
+            if not decoded_frames:
+                snap_bytes: bytes | None = None
+                try:
+                    snap_bytes = await ring_client.download_snapshot(
+                        tok,
+                        clip.camera_id,
+                        timestamp_ms=clip.start_ms,
+                        component_id=comp_id,
+                    )
+                except RingUnauthorizedError:
+                    refreshed = await recover_401_fn(cam_row.ring_account_id, tok_ver)
+                    if refreshed:
+                        token_cache[cam_row.ring_account_id] = (refreshed, tok_ver + 1)
+                        with contextlib.suppress(Exception):
+                            snap_bytes = await ring_client.download_snapshot(
+                                refreshed,
+                                clip.camera_id,
+                                timestamp_ms=clip.start_ms,
+                                component_id=comp_id,
+                            )
+                except Exception as snap_exc:
+                    logger.info(
+                        "reprocess_snapshot_fallback_skipped",
+                        run_id=run_id,
+                        camera_id=clip.camera_id,
+                        start_ms=clip.start_ms,
+                        error=str(snap_exc),
+                    )
+                if snap_bytes:
+                    total_egress_mb += len(snap_bytes) / (1024.0 * 1024.0)
+                    arr = np.frombuffer(snap_bytes, dtype=np.uint8)
+                    img_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                    if img_bgr is not None and img_bgr.size > 0:
+                        h_px, w_px = img_bgr.shape[:2]
+                        decoded_frames = [
+                            VideoFrame(
+                                image_bgr=img_bgr.astype(np.uint8, copy=False),
+                                metadata=FrameMetadata(
+                                    camera_id=clip.camera_id,
+                                    home_id=home_id,
+                                    org_id=cam_row.org_id,
+                                    timestamp_ms=clip.start_ms,
+                                    width=w_px,
+                                    height=h_px,
+                                    frame_index=0,
+                                    provider=CameraProvider.RING_PARTNER,
+                                    has_audio=False,
+                                ),
+                            )
+                        ]
+                        resolved_source_kind = "history_snapshot"
 
             if not decoded_frames:
                 clips_skipped += 1
@@ -533,7 +587,7 @@ async def execute_reprocess_home_day_job(
                 ReprocessedChunkUpdate(
                     external_chunk_key=clip.external_chunk_key,
                     camera_id=clip.camera_id,
-                    source_kind="ring_clip",
+                    source_kind=resolved_source_kind,
                     status="ANALYZED",
                     chunk_started_at_ms=decoded_frames[0].metadata.timestamp_ms,
                     chunk_ended_at_ms=decoded_frames[-1].metadata.timestamp_ms,
