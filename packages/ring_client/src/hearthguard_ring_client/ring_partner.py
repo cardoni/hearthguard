@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import uuid
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -30,6 +31,14 @@ from hearthguard_ring_client.auth import (
 from hearthguard_ring_client.source import VideoOnlyViolationError
 
 logger = structlog.get_logger(__name__)
+
+
+_TOKEN_QUERY_RE = re.compile(r"(access_token|token)=([^&\s'\"]+)", re.IGNORECASE)
+
+
+def redact_access_token_in_text(text: str) -> str:
+    """Redact any OAuth bearer/query token from transport error messages before logging."""
+    return _TOKEN_QUERY_RE.sub(r"\1=[REDACTED]", text)
 
 
 class RtspsAuthStrategy(StrEnum):
@@ -749,7 +758,7 @@ class RingPartnerClient:
         timestamp_ms: int,
         component_id: str | None = None,
     ) -> bytes | None:
-        """POST /v1/devices/{id}/media/image/download (+ 303 Location GET); returns None on 404."""
+        """POST /v1/devices/{id}/media/image/download (+ 303 Location GET); returns None on 404/416."""
         body: dict[str, Any] = {"type": "at_timestamp", "timestamp": timestamp_ms}
         if component_id is not None:
             body["components"] = [{"component_id": str(component_id)}]
@@ -760,10 +769,11 @@ class RingPartnerClient:
             access_token=access_token,
             json_body=body,
         )
-        if resp.status_code == 404:
+        # Ring returns 416 MEDIA_NOT_FOUND when no cloud media exists in the requested time window
+        if resp.status_code in (404, 416):
             return None
         resp = await self._follow_media_redirect(resp, access_token=access_token)
-        if resp.status_code == 404:
+        if resp.status_code in (404, 416):
             return None
         resp.raise_for_status()
         return bytes(resp.content)
@@ -832,10 +842,10 @@ class RingPartnerClient:
             access_token=access_token,
             json_body=payload,
         )
-        if resp.status_code == 404:
+        if resp.status_code in (404, 416):
             return None
         resp = await self._follow_media_redirect(resp, access_token=access_token)
-        if resp.status_code == 404:
+        if resp.status_code in (404, 416):
             return None
         resp.raise_for_status()
         return bytes(resp.content) if resp.content else None

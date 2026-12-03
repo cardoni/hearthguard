@@ -33,6 +33,7 @@ from hearthguard_ring_client.ring_partner import (
     RingPartnerClient,
     RtspsAuthStrategy,
     assert_sdp_video_only,
+    redact_access_token_in_text,
 )
 from hearthguard_ring_client.source import SnapshotResult, VideoFrame
 
@@ -379,7 +380,7 @@ class PowerAwareSnapshotProvider:
                 logger.info(
                     "ring_rtsps_micro_probe_failed",
                     device_id=device_id,
-                    error=str(probe_exc),
+                    error=redact_access_token_in_text(str(probe_exc)),
                 )
                 probed_frame = None
             if probed_frame is not None:
@@ -393,6 +394,110 @@ class PowerAwareSnapshotProvider:
             return SnapshotResult(frame=stale_frame, is_fresh=False, source_kind="cached_snapshot")
 
         return SnapshotResult(frame=None, is_fresh=False, source_kind="unavailable")
+
+
+def sample_event_snapshot_timestamps(
+    start_ms: int,
+    end_ms: int | None = None,
+    *,
+    now_ms: int | None = None,
+    max_samples: int = 4,
+) -> list[int]:
+    """Choose evenly spaced past/completed timestamps inside a Ring event window `[start_ms, end_ms]`."""
+    if start_ms <= 0 or max_samples <= 0:
+        return []
+    if end_ms is not None and end_ms > start_ms:
+        eff_end = min(end_ms, start_ms + 20_000)
+    elif now_ms is not None and now_ms > start_ms:
+        eff_end = min(now_ms, start_ms + 12_000)
+    else:
+        eff_end = start_ms + 9_000
+    if now_ms is not None:
+        eff_end = min(eff_end, now_ms)
+
+    span = eff_end - start_ms
+    if span <= 2_000 or max_samples == 1:
+        return [start_ms + max(0, min(1_000, span // 2))]
+
+    inner_start = start_ms + min(1_000, span // 6)
+    inner_end = max(inner_start, eff_end - min(1_000, span // 6))
+    if inner_end <= inner_start:
+        return [inner_start]
+
+    step = (inner_end - inner_start) / max(1, max_samples - 1)
+    timestamps: list[int] = []
+    for idx in range(max_samples):
+        ts = round(inner_start + idx * step)
+        if not timestamps or ts > timestamps[-1]:
+            timestamps.append(ts)
+    return timestamps
+
+
+async def fetch_event_snapshot_sequence(
+    *,
+    ring_client: RingPartnerClient,
+    access_token: str,
+    device_id: str,
+    home_id: str,
+    org_id: str = "family_default",
+    start_ms: int,
+    end_ms: int | None = None,
+    now_ms: int | None = None,
+    component_id: str | None = None,
+    max_samples: int = 4,
+) -> tuple[list[VideoFrame], float]:
+    """Fetch a deduplicated multi-frame video-only snapshot sequence across an event window.
+
+    Used when Ring `/media/video/download` returns 403/404/416 while `/media/image/download`
+    is authorized and has recorded media at the event timestamps.
+    """
+    sample_ts_list = sample_event_snapshot_timestamps(
+        start_ms, end_ms, now_ms=now_ms, max_samples=max_samples
+    )
+    frames: list[VideoFrame] = []
+    seen_hashes: set[str] = set()
+    total_bytes = 0
+
+    for ts_ms in sample_ts_list:
+        raw_img = await ring_client.download_snapshot(
+            access_token,
+            device_id,
+            timestamp_ms=ts_ms,
+            component_id=component_id,
+        )
+        if not raw_img:
+            continue
+        total_bytes += len(raw_img)
+        digest = hashlib.sha256(raw_img).hexdigest()
+        if digest in seen_hashes:
+            continue
+        arr = np.frombuffer(raw_img, dtype=np.uint8)
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if bgr is None or bgr.size == 0:
+            continue
+        seen_hashes.add(digest)
+        bgr_u8 = np.asarray(bgr, dtype=np.uint8)
+        h, w = bgr_u8.shape[:2]
+        frames.append(
+            VideoFrame(
+                image_bgr=bgr_u8,
+                metadata=FrameMetadata(
+                    camera_id=device_id,
+                    home_id=home_id,
+                    org_id=org_id,
+                    timestamp_ms=ts_ms,
+                    width=w,
+                    height=h,
+                    frame_index=len(frames),
+                    is_ir_night=detect_ir_night_mode(bgr_u8),
+                    provider=CameraProvider.RING_PARTNER,
+                    has_audio=False,
+                ),
+            )
+        )
+
+    egress_mb = round(total_bytes / (1024.0 * 1024.0), 4)
+    return frames, egress_mb
 
 
 def decode_clip_bytes_video_only(

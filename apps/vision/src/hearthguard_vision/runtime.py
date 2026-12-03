@@ -69,6 +69,7 @@ from hearthguard_ring_client.ring_partner import (
     RingPartnerClient,
     RtspsAuthStrategy,
     StreamBudgetManager,
+    redact_access_token_in_text,
 )
 from hearthguard_ring_client.source import VideoFrame
 from hearthguard_ring_client.transports import (
@@ -76,6 +77,7 @@ from hearthguard_ring_client.transports import (
     PowerAwareSnapshotProvider,
     PyAvRtspsTransport,
     decode_clip_bytes_video_only,
+    fetch_event_snapshot_sequence,
 )
 from hearthguard_vision.geometry import ZoneClassifier
 from hearthguard_vision.inference.base import (
@@ -789,7 +791,7 @@ class MultiHomeVisionRuntime:
                             "vision_rtsps_attempt_fallback",
                             camera_id=job.camera_id,
                             strategy=strategy.value,
-                            error=str(rtsps_exc),
+                            error=redact_access_token_in_text(str(rtsps_exc)),
                         )
             finally:
                 self._budget.release_stream(job.home_id)
@@ -799,6 +801,65 @@ class MultiHomeVisionRuntime:
             clip_frames, clip_mb = await _try_download_ring_clip(access_token, token_ver)
             if clip_frames:
                 return clip_frames, "ring_clip", clip_mb
+
+        # 1c. Event-window multi-snapshot sampling for motion_human / ring_clip when MP4 clip download is 403/unavailable
+        if job.job_type in ("motion_human", "ring_clip"):
+            ev_start_raw = payload.get("start_timestamp_ms") or payload.get("timestamp")
+            ev_end_raw = payload.get("end_timestamp_ms") or payload.get("end_timestamp")
+            ev_start_ms = (
+                int(ev_start_raw)
+                if isinstance(ev_start_raw, (int, float)) and ev_start_raw > 0
+                else 0
+            )
+            ev_end_ms = (
+                int(ev_end_raw) if isinstance(ev_end_raw, (int, float)) and ev_end_raw > 0 else None
+            )
+            has_elapsed_window = ev_start_ms > 0 and (
+                (ev_end_ms is not None and ev_end_ms > ev_start_ms)
+                or (now_ms - ev_start_ms) >= 3_000
+            )
+            if has_elapsed_window:
+                try:
+                    snap_seq, snap_mb = await fetch_event_snapshot_sequence(
+                        ring_client=self._ring_client,
+                        access_token=access_token,
+                        device_id=job.camera_id,
+                        home_id=job.home_id,
+                        org_id=cam_row.org_id,
+                        start_ms=ev_start_ms,
+                        end_ms=ev_end_ms,
+                        now_ms=now_ms,
+                        component_id=comp_id,
+                        max_samples=4,
+                    )
+                except RingUnauthorizedError:
+                    refreshed = await self._recover_ring_token_401(ring_account_id, token_ver)
+                    if refreshed:
+                        with contextlib.suppress(Exception):
+                            snap_seq, snap_mb = await fetch_event_snapshot_sequence(
+                                ring_client=self._ring_client,
+                                access_token=refreshed,
+                                device_id=job.camera_id,
+                                home_id=job.home_id,
+                                org_id=cam_row.org_id,
+                                start_ms=ev_start_ms,
+                                end_ms=ev_end_ms,
+                                now_ms=self._clock.now_ms(),
+                                component_id=comp_id,
+                                max_samples=4,
+                            )
+                    else:
+                        snap_seq, snap_mb = [], 0.0
+                except Exception as seq_exc:
+                    logger.info(
+                        "vision_event_snapshot_sequence_fallback",
+                        camera_id=job.camera_id,
+                        start_ms=ev_start_ms,
+                        error=str(seq_exc),
+                    )
+                    snap_seq, snap_mb = [], 0.0
+                if snap_seq:
+                    return snap_seq, "event_snapshots", snap_mb
 
         # 2. Power-aware snapshot path (primary for snapshot_watch; automatic fallback for motion_human/ring_clip)
         async def _multi_strategy_keyframe_probe(
@@ -825,7 +886,7 @@ class MultiHomeVisionRuntime:
                         "vision_rtsps_micro_probe_strategy_failed",
                         camera_id=job.camera_id,
                         strategy=strat.value,
-                        error=str(tx_exc),
+                        error=redact_access_token_in_text(str(tx_exc)),
                     )
             return None
 
@@ -1228,7 +1289,7 @@ class MultiHomeVisionRuntime:
                     frames=frames,
                     from_watch_poll=(job.job_type == "snapshot_watch"),
                     preview_only=(source_kind == "cached_snapshot"),
-                    normalize_clip_timestamps=(source_kind == "ring_clip"),
+                    normalize_clip_timestamps=(source_kind in ("ring_clip", "event_snapshots")),
                 )
                 emitted.extend(frame_events)
         except Exception as exc:

@@ -22,8 +22,6 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
-import cv2
-import numpy as np
 import structlog
 from sqlalchemy import select
 
@@ -39,7 +37,6 @@ from hearthguard_core.db.models import (
 from hearthguard_core.db.session import DatabaseManager
 from hearthguard_core.schemas import (
     CameraProvider,
-    FrameMetadata,
     PowerSource,
     TelemetryEvent,
     TelemetryEventType,
@@ -48,7 +45,10 @@ from hearthguard_core.schemas import (
 from hearthguard_ring_client.auth import RingUnauthorizedError
 from hearthguard_ring_client.ring_partner import RingPartnerClient
 from hearthguard_ring_client.source import VideoFrame
-from hearthguard_ring_client.transports import decode_clip_bytes_video_only
+from hearthguard_ring_client.transports import (
+    decode_clip_bytes_video_only,
+    fetch_event_snapshot_sequence,
+)
 from hearthguard_vision.inference.base import DetectorPoseEngine
 from hearthguard_vision.inference.vlm import (
     BudgetedVlmVerifier,
@@ -503,26 +503,37 @@ async def execute_reprocess_home_day_job(
                     )
                     decoded_frames = []
 
-            # Fallback: if Ring `/media/video/download` returned 403/404 or empty, try historical snapshot
+            # Fallback: if Ring `/media/video/download` returned 403/404/416 or empty, sample historical snapshots across the event window
             if not decoded_frames:
-                snap_bytes: bytes | None = None
+                snap_frames: list[VideoFrame] = []
+                snap_mb = 0.0
                 try:
-                    snap_bytes = await ring_client.download_snapshot(
-                        tok,
-                        clip.camera_id,
-                        timestamp_ms=clip.start_ms,
+                    snap_frames, snap_mb = await fetch_event_snapshot_sequence(
+                        ring_client=ring_client,
+                        access_token=tok,
+                        device_id=clip.camera_id,
+                        home_id=home_id,
+                        org_id=cam_row.org_id,
+                        start_ms=clip.start_ms,
+                        end_ms=clip.end_ms,
                         component_id=comp_id,
+                        max_samples=4,
                     )
                 except RingUnauthorizedError:
                     refreshed = await recover_401_fn(cam_row.ring_account_id, tok_ver)
                     if refreshed:
                         token_cache[cam_row.ring_account_id] = (refreshed, tok_ver + 1)
                         with contextlib.suppress(Exception):
-                            snap_bytes = await ring_client.download_snapshot(
-                                refreshed,
-                                clip.camera_id,
-                                timestamp_ms=clip.start_ms,
+                            snap_frames, snap_mb = await fetch_event_snapshot_sequence(
+                                ring_client=ring_client,
+                                access_token=refreshed,
+                                device_id=clip.camera_id,
+                                home_id=home_id,
+                                org_id=cam_row.org_id,
+                                start_ms=clip.start_ms,
+                                end_ms=clip.end_ms,
                                 component_id=comp_id,
+                                max_samples=4,
                             )
                 except Exception as snap_exc:
                     logger.info(
@@ -532,29 +543,10 @@ async def execute_reprocess_home_day_job(
                         start_ms=clip.start_ms,
                         error=str(snap_exc),
                     )
-                if snap_bytes:
-                    total_egress_mb += len(snap_bytes) / (1024.0 * 1024.0)
-                    arr = np.frombuffer(snap_bytes, dtype=np.uint8)
-                    img_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-                    if img_bgr is not None and img_bgr.size > 0:
-                        h_px, w_px = img_bgr.shape[:2]
-                        decoded_frames = [
-                            VideoFrame(
-                                image_bgr=img_bgr.astype(np.uint8, copy=False),
-                                metadata=FrameMetadata(
-                                    camera_id=clip.camera_id,
-                                    home_id=home_id,
-                                    org_id=cam_row.org_id,
-                                    timestamp_ms=clip.start_ms,
-                                    width=w_px,
-                                    height=h_px,
-                                    frame_index=0,
-                                    provider=CameraProvider.RING_PARTNER,
-                                    has_audio=False,
-                                ),
-                            )
-                        ]
-                        resolved_source_kind = "history_snapshot"
+                if snap_frames:
+                    total_egress_mb += snap_mb
+                    decoded_frames = snap_frames
+                    resolved_source_kind = "event_snapshots"
 
             if not decoded_frames:
                 clips_skipped += 1
