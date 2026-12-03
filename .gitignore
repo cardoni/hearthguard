@@ -23,6 +23,16 @@ models/*.onnx
 models/*.pth
 eval/datasets/private/
 eval/datasets/public/
+eval/datasets/omnifall/
+eval/datasets/**/*.mp4
+eval/datasets/**/*.avi
+eval/datasets/**/*.mkv
+eval/datasets/**/*.webm
+eval/datasets/**/*.tar
+eval/datasets/**/*.tar.gz
+eval/datasets/**/*.tar.zst
+eval/datasets/**/*.zip
+eval/datasets/**/*.h5
 eval/reports/*.json
 eval/reports/*.md
 

@@ -1,4 +1,4 @@
-.PHONY: sync lint format typecheck test eval ci fetch-models migrate fly-deploy-backend fly-deploy-vision fly-deploy-web
+.PHONY: sync lint format typecheck test eval eval-smoke ci fetch-models fetch-omnifall migrate fly-deploy-backend fly-deploy-vision fly-deploy-web
 
 UV ?= uv
 
@@ -22,10 +22,16 @@ test:
 eval:
 	$(UV) run python -m eval.cli --out-dir eval/reports
 
+eval-smoke:
+	$(UV) run python -m eval.cli --out-dir eval/reports --smoke
+
 ci: lint typecheck test eval
 
 fetch-models:
 	$(UV) run python scripts/fetch_models.py --out-dir models
+
+fetch-omnifall:
+	$(UV) run python scripts/fetch_omnifall.py --out-dir eval/datasets/omnifall --splits staged-gmdcsa24 of-syn
 
 migrate:
 	$(UV) run alembic upgrade head

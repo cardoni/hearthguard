@@ -54,6 +54,8 @@ class PostureFeatures:
 class PostureFeatureExtractor:
     """Stateful sliding-window feature extractor for tracked persons."""
 
+    _RAPID_DESCENT_IMPACT_WINDOW_MS = 1_400
+
     def __init__(
         self,
         calibrator: GroundPlaneCalibrator,
@@ -63,6 +65,7 @@ class PostureFeatureExtractor:
         self._t = thresholds
         self._history: dict[int, deque[_HistoryPoint]] = {}
         self._standing_torso_by_track: dict[int, float] = {}
+        self._last_rapid_descent_ms: dict[int, int] = {}
 
     def extract(
         self,
@@ -115,17 +118,28 @@ class PostureFeatureExtractor:
         torso_angle_deg = abs(signed_raw_angle - local_vert_deg)
         height_ratio = track.bbox.height / max(expected_h, 1e-4)
         hip_height_ratio = max(0.0, ground.y - hip_y) / max(expected_h, 1e-4)
+        leg_fraction = max(0.0, ground.y - hip_y) / max(track.bbox.height, 1e-4)
         foreshortening_ratio = (
             (torso_len / max(expected_torso, 1e-4)) if torso_len is not None else height_ratio
         )
 
-        # Update per-track standing reference & online ground-plane calibration when clearly upright
+        # Update per-track standing reference & online ground-plane calibration when clearly upright.
+        # On uncalibrated ceiling/distant mounts, allow a scale-invariant standing bootstrap so
+        # GroundPlaneCalibrator converges instead of staying stuck on wall-mount priors.
+        is_cold_start_standing = (
+            not self._calibrator.is_calibrated
+            and not zone.on_elevated_furniture
+            and torso_angle_deg < 24.0
+            and track.bbox.aspect_ratio < 0.72
+            and track.bbox.height >= 0.16
+            and leg_fraction >= 0.34
+        )
         is_clearly_upright = (
             torso_angle_deg < 30.0
             and height_ratio >= 0.72
-            and track.bbox.aspect_ratio < 0.88
+            and track.bbox.aspect_ratio <= 0.92
             and hip_height_ratio >= 0.42
-        )
+        ) or is_cold_start_standing
         if is_clearly_upright and track.confidence >= 0.50:
             if torso_len is not None and torso_len > 0.02:
                 prev = self._standing_torso_by_track.get(track.track_id)
@@ -177,29 +191,61 @@ class PostureFeatureExtractor:
                 upward_vel = max(upward_vel, max(rise_sh, rise_h) / dt_sec)
 
         # Axial/foreshortened fall OR classic horizontal sprawl
+        has_reliable_torso_pose = (
+            shoulder_res is not None and hip_res is not None and pose_conf >= 0.40
+        )
+        # Standing person bending forward at the waist still has full leg elevation & tall narrow box.
+        is_standing_bend = (
+            height_ratio >= 0.72
+            and hip_height_ratio >= 0.48
+            and leg_fraction >= 0.42
+            and track.bbox.aspect_ratio < 0.68
+        )
+        # Wide bbox (e.g. outstretched arms while sitting) must not override a clearly vertical torso.
+        pose_contradicts_horizontal = (
+            has_reliable_torso_pose and torso_angle_deg < 35.0 and foreshortening_ratio > 0.65
+        )
+
         is_axial_collapse = (
             foreshortening_ratio <= self._t.foreshortening_collapsed_ratio
             and height_ratio <= self._t.compact_height_ratio
             and hip_height_ratio <= self._t.low_hip_height_ratio
         )
         is_horizontal_collapsed = (
-            torso_angle_deg >= self._t.torso_horizontal_deg
-            or track.bbox.aspect_ratio >= self._t.bbox_horizontal_aspect_ratio
+            (torso_angle_deg >= self._t.torso_horizontal_deg and not is_standing_bend)
+            or (
+                track.bbox.aspect_ratio >= self._t.bbox_horizontal_aspect_ratio
+                and not pose_contradicts_horizontal
+            )
             or is_axial_collapse
         )
         is_low_or_seated = (
             is_horizontal_collapsed
             or height_ratio <= self._t.compact_height_ratio + 0.08
             or hip_height_ratio <= self._t.low_hip_height_ratio
-            or torso_angle_deg >= self._t.torso_horizontal_deg - 12.0
+            or (torso_angle_deg >= self._t.torso_horizontal_deg - 12.0 and not is_standing_bend)
         )
         is_actively_recovering = (
             upward_vel >= self._t.upward_recovery_vel_threshold and not is_clearly_upright
         )
-        is_rapid_fall_event = (
+
+        # Bridge mid-fall peak descent into landing collapse: downward velocity peaks just before
+        # floor impact decelerates the body into horizontal sprawl.
+        if zone.on_elevated_furniture or is_clearly_upright:
+            self._last_rapid_descent_ms.pop(track.track_id, None)
+        elif (
             descent_vel_norm >= self._t.rapid_descent_vel_per_sec
             and recent_drop_ratio >= self._t.rapid_descent_min_drop_ratio
-            and is_horizontal_collapsed
+        ):
+            self._last_rapid_descent_ms[track.track_id] = timestamp_ms
+
+        last_rapid = self._last_rapid_descent_ms.get(track.track_id)
+        had_recent_rapid_descent = (
+            last_rapid is not None
+            and (timestamp_ms - last_rapid) <= self._RAPID_DESCENT_IMPACT_WINDOW_MS
+        )
+        is_rapid_fall_event = (
+            not zone.on_elevated_furniture and is_horizontal_collapsed and had_recent_rapid_descent
         )
 
         return PostureFeatures(
@@ -229,3 +275,4 @@ class PostureFeatureExtractor:
                 if not hist or (now_ms - hist[-1].timestamp_ms) > 30_000:
                     del self._history[tid]
                     self._standing_torso_by_track.pop(tid, None)
+                    self._last_rapid_descent_ms.pop(tid, None)
